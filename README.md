@@ -74,13 +74,11 @@ uv run python -m davinci_ai_cut.video_probe /path/to/video.mp4
 - `has_audio` / `audio_codec` / `audio_sample_rate` / `audio_channels` / `audio_start_time`：主音频流信息（跳过 `attached_pic` 封面流；无音频或缺失为 `null`）
 - `vfr_status`：`cfr` / `mild_jitter`（轻微抖动）/ `vfr`（明显可变帧率）/ `unknown`（PTS 缺失过多、数量不足或关闭深度检测无法判断）
 - `suspected_vfr`：仅在 `vfr_status == "vfr"` 时为 `true`
-- `deep_vfr_checked` / `scanned_packets` / `vfr_reasons` / `pts_interval_stats`：深度扫描状态、判定原因明细与帧间隔分布（含 `time_base`、`min`/`median`/`max` 间隔、偏差、轻微/明显异常计数及 `distribution` 分箱）；计算帧间隔前先按 PTS 排序，避免 B 帧解码顺序误判
+- `deep_vfr_checked` / `scanned_packets` / `vfr_reasons` / `pts_interval_stats`：深度扫描状态、判定原因明细与帧间隔分布（含 `time_base`、`min`/`median`/`max` 间隔、偏差、轻微/明显异常计数及 `distribution` 分箱）；计算帧间隔前先按 PTS 排序，避免 B 帧解码顺序误判；使用 `--max-packets N` 时实际多请求 1 个哨兵包（`N + 1`）确认是否真的截断，总包数恰好等于 `N` 时不会误剔除末尾 B 帧重排点
 
 已知待办（Issue，暂未创建远端 Issue）：
 
-- `--max-packets` 边界行为待产品决策（当前保持既有语义不变，已在 [tests/test_video_probe.py](tests/test_video_probe.py) 的 `test_probe_unit_max_packets_exact_count_boundary_documented` 中记录）：
-  1. 视频总包数恰好等于 `--max-packets` 时，当前按 `scanned_packets >= max_packets` 推断为截断，也会剔除排序后末尾 `has_b_frames` 个 PTS 点；
-  2. 多级/金字塔 B 帧或剩余点数不足 `3` 时的截断剔除策略待后续评估。
+- 多级/金字塔 B 帧（如 `has_b_frames >= 3`）或截断后剩余点数不足 `3` 时的尾部剔除策略待后续评估。
 
 ## 开发与检查
 

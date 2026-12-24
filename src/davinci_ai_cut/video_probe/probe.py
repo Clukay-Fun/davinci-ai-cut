@@ -849,9 +849,9 @@ def _probe_video_packets(
     input_path: Path,
     stream_index: int,
     config: ProbeConfig,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], bool]:
     """
-    使用 ffprobe 扫描视频数据包时间戳（不解码像素帧）。
+    使用 ffprobe 扫描视频数据包时间戳（不解码像素帧），并返回真实截断状态。
 
     参数:
         - input_path: 输入视频路径。
@@ -860,7 +860,10 @@ def _probe_video_packets(
 
     功能:
         - 仅查询 packet=pts,pts_time，不调用 -show_frames 进行解码。
-        - 当指定 max_packets 时通过 -read_intervals 限制读取包数。
+        - 未设置 max_packets 时扫描全部数据包，返回 (packets, False)。
+        - 设置 max_packets 时向 ffprobe 多请求 1 个哨兵包（%+#{max_packets + 1}）：
+          若读到第 max_packets + 1 个包，说明仍有后续数据（truncated=True），
+          并仅返回前 max_packets 个包；否则说明已完整读取（truncated=False）。
     """
     args = [
         "-select_streams",
@@ -869,14 +872,18 @@ def _probe_video_packets(
         "packet=pts,pts_time",
     ]
     if config.max_packets is not None:
-        args.extend(["-read_intervals", f"%+#{config.max_packets}"])
+        args.extend(["-read_intervals", f"%+#{config.max_packets + 1}"])
     args.append(str(input_path))
 
     payload = _run_ffprobe_json(args, timeout=config.timeout)
     packets = payload.get("packets")
     if not isinstance(packets, list):
         raise ExternalToolError("ffprobe 数据包输出缺少 packets 列表。")
-    return packets
+    if config.max_packets is None:
+        return packets, False
+    if len(packets) > config.max_packets:
+        return packets[: config.max_packets], True
+    return packets, False
 
 
 # endregion
@@ -1006,7 +1013,7 @@ def probe_video(input_path: str | Path, config: ProbeConfig | None = None) -> Vi
         stream_index = video_stream.get("index")
         if not isinstance(stream_index, int):
             raise InputMediaError("主视频流缺少有效的 index 字段，无法执行深度 VFR 检测。")
-        packets = _probe_video_packets(path, stream_index, cfg)
+        packets, truncated = _probe_video_packets(path, stream_index, cfg)
         scanned_packets = len(packets)
         deep_vfr_checked = True
 
@@ -1016,9 +1023,8 @@ def probe_video(input_path: str | Path, config: ProbeConfig | None = None) -> Vi
             format_fraction(time_base) if all_int_pts and time_base is not None else None
         )
         has_b_frames = max(0, int(video_stream.get("has_b_frames") or 0))
-        # 已知边界（暂存待产品决策，不改变既有语义）：
-        # 当总包数恰好等于 max_packets 时也会判定为截断并剔除末尾 has_b_frames 个点。
-        truncated = cfg.max_packets is not None and scanned_packets >= cfg.max_packets
+        # 仅在确实读到第 max_packets + 1 个哨兵包（truncated=True）时，
+        # 才在 _analyze_pts_intervals 中剔除存在 B 帧时的末尾重排点。
 
         (
             deep_status,

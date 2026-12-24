@@ -299,7 +299,8 @@ def test_probe_unit_bframe_pts_sorted_and_max_packets_trim(
     video_file.write_bytes(b"placeholder")
 
     meta_payload = _build_base_probe_payload(has_b_frames=2)
-    # 模拟解码顺序截断：包含提前出现的 6006，缺少 4004 和 5005
+    # 模拟真实截断：请求 max_packets + 1 = 7 个包并读到 7 个（第 7 个为哨兵包），
+    # 仅分析前 6 个解码顺序包（含提前出现的 6006，缺 4004 和 5005）
     truncated_packets = {
         "packets": [
             {"pts": 0},
@@ -308,6 +309,7 @@ def test_probe_unit_bframe_pts_sorted_and_max_packets_trim(
             {"pts": 2002},
             {"pts": 6006},
             {"pts": 4004},
+            {"pts": 5005},
         ]
     }
     captured_args: list[list[str]] = []
@@ -323,39 +325,70 @@ def test_probe_unit_bframe_pts_sorted_and_max_packets_trim(
     meta = probe_video(video_file, config=ProbeConfig(max_packets=6))
     assert meta.suspected_vfr is False
     assert meta.scanned_packets == 6
+    assert meta.pts_interval_stats is not None
+    assert meta.pts_interval_stats.valid_pts_count == 6
+    # 确认截断且 has_b_frames=2 时剔除了末尾 2 个重排点 -> 4 个 PTS -> 3 个正间隔
+    assert meta.pts_interval_stats.interval_count == 3
     assert "-read_intervals" in captured_args[1]
-    assert "%+#6" in captured_args[1]
+    assert "%+#7" in captured_args[1]
 
 
+@pytest.mark.parametrize(
+    ("total_packets", "has_b_frames", "max_packets", "expected_scanned", "expected_intervals"),
+    [
+        # 总包数 < max_packets：不截断、不剔除
+        (5, 2, 6, 5, 4),
+        (5, 0, 6, 5, 4),
+        # 总包数 == max_packets：不截断、不剔除 has_b_frames 个点
+        (6, 2, 6, 6, 5),
+        (6, 0, 6, 6, 5),
+        # 总包数 > max_packets：确认截断，仅保留前 6 包；仅在有 B 帧时剔除末尾 2 点
+        (7, 2, 6, 6, 3),
+        (7, 0, 6, 6, 5),
+        # 默认全量扫描：不传 -read_intervals，不截断
+        (6, 2, None, 6, 5),
+    ],
+)
 def test_probe_unit_max_packets_exact_count_boundary_documented(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    total_packets: int,
+    has_b_frames: int,
+    max_packets: int | None,
+    expected_scanned: int,
+    expected_intervals: int,
 ) -> None:
     """
-    记录当前 --max-packets 边界行为（暂不修改语义，待产品决策）。
+    验证基于 max_packets + 1 哨兵包的截断判断在所有边界组合下均准确。
 
     功能:
-        - 当文件总包数恰好等于 max_packets 且 has_b_frames=2 时，
-          当前实现以 scanned_packets >= max_packets 推断截断，
-          仍会剔除排序后末尾 2 个 PTS 点（6 个包得到 3 个正间隔）。
+        - 覆盖总包数 < / == / > max_packets、有/无 B 帧及默认全量扫描。
+        - 总包数 == max_packets 时不再误判截断或剔除末尾 has_b_frames 个 PTS 点。
     """
     video_file = tmp_path / "exact_limit.mp4"
     video_file.write_bytes(b"placeholder")
 
-    meta_payload = _build_base_probe_payload(has_b_frames=2)
-    full_six_packets = {"packets": [{"pts": i * 1001} for i in range(6)]}
-    monkeypatch.setattr(
-        "davinci_ai_cut.video_probe.probe._run_ffprobe_json",
-        lambda args, timeout: meta_payload if "-show_streams" in args else full_six_packets,
-    )
+    meta_payload = _build_base_probe_payload(has_b_frames=has_b_frames)
+    all_packets = {"packets": [{"pts": i * 1001} for i in range(total_packets)]}
+    captured_args: list[list[str]] = []
 
-    meta = probe_video(video_file, config=ProbeConfig(max_packets=6))
-    assert meta.scanned_packets == 6
+    def fake_ffprobe(args: list[str], timeout: float) -> dict[str, Any]:
+        captured_args.append(args)
+        return meta_payload if "-show_streams" in args else all_packets
+
+    monkeypatch.setattr("davinci_ai_cut.video_probe.probe._run_ffprobe_json", fake_ffprobe)
+
+    meta = probe_video(video_file, config=ProbeConfig(max_packets=max_packets))
+    assert meta.scanned_packets == expected_scanned
     assert meta.pts_interval_stats is not None
-    assert meta.pts_interval_stats.valid_pts_count == 6
-    # 记录既有边界行为：6 包经末尾剔除 2 点后仅统计 4 个 PTS -> 3 个间隔
-    assert meta.pts_interval_stats.interval_count == 3
+    assert meta.pts_interval_stats.valid_pts_count == expected_scanned
+    assert meta.pts_interval_stats.interval_count == expected_intervals
     assert meta.vfr_status == "cfr"
+    if max_packets is None:
+        assert "-read_intervals" not in captured_args[1]
+    else:
+        assert "-read_intervals" in captured_args[1]
+        assert f"%+#{max_packets + 1}" in captured_args[1]
 
 
 def test_probe_unit_coded_size_and_pixel_format(
@@ -870,6 +903,67 @@ def test_probe_integration_bframe_cfr_with_audio(tmp_path: Path) -> None:
     assert limited.deep_vfr_checked is True
     assert limited.scanned_packets == 6
     assert limited.suspected_vfr is False
+
+
+@pytest.mark.parametrize("bf_value", [2, 0])
+def test_probe_integration_max_packets_truncation_boundaries(
+    tmp_path: Path,
+    bf_value: int,
+) -> None:
+    """
+    集成测试：在真实 ffmpeg/ffprobe 生成的有/无 B 帧视频上验证 --max-packets 边界。
+
+    功能:
+        - 验证默认全量扫描、总包数 < max_packets、总包数 == max_packets 均不截断不剔除。
+        - 验证总包数 > max_packets 时真正触发截断，且仅在存在 B 帧时剔除末尾重排点。
+    """
+    _require_ffmpeg_tools()
+    sample = tmp_path / f"boundary_bf{bf_value}.mp4"
+    _run_ffmpeg(
+        [
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=160x90:rate=30000/1001:duration=0.3",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-bf",
+            str(bf_value),
+            str(sample),
+        ]
+    )
+
+    # 默认全量扫描得到真实总包数与间隔数
+    full_meta = probe_video(sample)
+    total = full_meta.scanned_packets
+    assert total >= 8
+    assert full_meta.pts_interval_stats is not None
+    assert full_meta.pts_interval_stats.interval_count == total - 1
+    assert full_meta.vfr_status == "cfr"
+
+    # 总包数 < max_packets：不截断
+    gt_meta = probe_video(sample, config=ProbeConfig(max_packets=total + 1))
+    assert gt_meta.scanned_packets == total
+    assert gt_meta.pts_interval_stats is not None
+    assert gt_meta.pts_interval_stats.interval_count == total - 1
+    assert gt_meta.vfr_status == "cfr"
+
+    # 总包数 == max_packets：不截断，即使有 B 帧也不剔除末尾重排点
+    eq_meta = probe_video(sample, config=ProbeConfig(max_packets=total))
+    assert eq_meta.scanned_packets == total
+    assert eq_meta.pts_interval_stats is not None
+    assert eq_meta.pts_interval_stats.interval_count == total - 1
+    assert eq_meta.vfr_status == "cfr"
+
+    # 总包数 > max_packets：确认截断，仅分析前 total - 1 包；有 B 帧时剔除末尾重排点
+    lt_meta = probe_video(sample, config=ProbeConfig(max_packets=total - 1))
+    assert lt_meta.scanned_packets == total - 1
+    assert lt_meta.pts_interval_stats is not None
+    expected_lt_intervals = (total - 1) - bf_value - 1 if bf_value > 0 else (total - 1) - 1
+    assert lt_meta.pts_interval_stats.interval_count == expected_lt_intervals
+    assert lt_meta.vfr_status == "cfr"
 
 
 def test_probe_integration_portrait_rotation_and_no_audio(tmp_path: Path) -> None:
