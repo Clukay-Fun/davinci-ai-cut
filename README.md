@@ -1,60 +1,91 @@
 # davinci-ai-cut
 
-面向 DaVinci Resolve 的日更口播视频辅助工具。输入原始口播、文案和可选参考视频，输出字幕、粗剪时间线、封面候选和复核报告。
+以用户文案为准的口播粗剪命令行工具，面向 DaVinci Resolve 免费版（仅通过 FCPXML、SRT 等文件导入对接，不依赖外部脚本接口和 Studio 功能）。
 
-## 能做什么
+## 当前进度
 
-- 解析视频参数
-- 使用音频理解工具转写口播
-- 按用户文案对齐并生成 SRT
-- 检测开头、结尾和明显停顿
-- 抽取封面候选帧
-- 分析参考视频的基础节奏和剪切点
-- 生成可导入 DaVinci Resolve 的 FCPXML
-- 检查字幕截断、重影、黑边和挡脸
+按照 [AGENTS.md](AGENTS.md) 约定顺序推进，做到哪个模块建哪个目录：
 
-## 安装
+1. `video_probe`：**已实现**（CLI 子命令 `probe`）
+2. `video_transcribe`：未开始（计划使用 `mlx-whisper`）
+3. `silence_report`：未开始
+4. `fcpxml_builder`：未开始（完成后暂停实测）
+5. `subtitle_align`：未开始（完成后暂停实测）
+6. `cover_extract`：未开始
+7. `reference_analyze`：未开始
+8. `video_review`：未开始（完成后暂停实测）
+
+## 环境要求
+
+- macOS（Apple Silicon，开发机 M2）
+- Python 3.12 与 [`uv`](https://docs.astral.sh/uv/)
+- 系统已安装 `ffmpeg` / `ffprobe` 并在 `PATH` 中可用
+
+## 安装与环境检查
 
 ```bash
-git clone https://github.com/Clukay-Fun/davinci-ai-cut.git
-cd davinci-ai-cut
-python3 -m venv .venv
-source .venv/bin/activate
-python scripts/check_env.py
+uv sync
+uv run python scripts/check_env.py
 ```
 
-FFmpeg 和 FFprobe 需要提前安装并在 PATH 中可用。
+## 使用方法
 
-## 排错
+### 查看帮助
 
-运行 `python scripts/check_env.py` 检查 FFmpeg。需要检查转写模型时运行 `python scripts/check_env.py --model <模型模块名>`。如果模型未安装，先按对应模型的安装说明配置，再重复检查。
+```bash
+uv run davinci-ai-cut --help
+uv run davinci-ai-cut probe --help
+```
 
-如果 DaVinci 无法读取 FCPXML，先确认素材路径没有被移动，再单独导入生成的 SRT。
+### `video_probe`：探测视频元数据与疑似 VFR
+
+```bash
+# 默认输出 JSON 到 stdout，并开启数据包级深度 VFR 检测（扫描全部数据包、不解码）
+uv run davinci-ai-cut probe /path/to/video.mp4
+
+# 写入 JSON 文件（默认拒绝覆盖已有文件；如需覆盖加 --overwrite；始终禁止覆盖输入素材）
+uv run davinci-ai-cut probe /path/to/video.mp4 --output workspace/probe.json
+
+# 关闭深度 VFR 检测
+uv run davinci-ai-cut probe /path/to/video.mp4 --no-deep-vfr
+
+# 限制深度检测扫描的数据包数量
+uv run davinci-ai-cut probe /path/to/video.mp4 --max-packets 300
+
+# 单独运行模块
+uv run python -m davinci_ai_cut.video_probe /path/to/video.mp4
+```
+
+输出字段说明：
+
+- `duration`：精确时长分数字符串（单位秒）
+- `width` / `height`：编码物理宽高（像素）
+- `rotation`：旋转角度（优先读取 `Display Matrix`，缺失时回退 `tags.rotate`；无旋转为 `0`）
+- `display_width` / `display_height`：应用旋转角度后的显示宽高（暂未对非 `1:1` SAR 做缩放）
+- `frame_rate`：规范帧率分数字符串（优先取 `avg_frame_rate`，无效时回退 `r_frame_rate`）
+- `avg_frame_rate` / `r_frame_rate`：`ffprobe` 返回的两个原始值
+- `video_codec` / `audio_codec` / `has_audio`：主视频/音频流编码及音频存在状态（跳过 `attached_pic` 封面流）
+- `suspected_vfr` / `deep_vfr_checked` / `scanned_packets` / `vfr_reasons`：疑似可变帧率检测结果与原因明细；计算帧间隔前先按 PTS 排序，避免 B 帧解码顺序误判
+
+## 开发与检查
+
+```bash
+uv run pytest
+uv run ruff check
+uv run ruff format --check
+```
 
 ## 目录结构
 
-| 路径 | 用途 |
-| --- | --- |
-| `src/video_probe/` | 解析视频元数据 |
-| `src/video_transcribe/` | 音频转写接口 |
-| `src/subtitle_align/` | 文案与转写时间码对齐 |
-| `src/silence_report/` | 停顿检测与报告 |
-| `src/cover_extract/` | 封面候选抽帧 |
-| `src/reference_analyze/` | 参考视频分析 |
-| `src/fcpxml_builder/` | 生成 DaVinci 可导入时间线 |
-| `src/video_review/` | 视觉复核报告 |
-| `scripts/check_env.py` | 检查 FFmpeg 和转写模型环境 |
-| `tests/` | 自动化测试 |
-| `docs/` | 设计和使用文档 |
-| `requirements.lock` | 当前依赖锁定说明 |
-
-## 第一版不做什么
-
-- 不直接操作 DaVinci Resolve 图形界面
-- 不生成或维护 Media Workspace 工程
-- 不擅自改写用户文案和观点
-- 不自动猜测复杂 B-roll、动画和调色
-- 不覆盖原始视频和原始字幕
+```text
+src/davinci_ai_cut/
+  cli.py           统一命令行入口
+  common/          精确有理数时间换算与统一异常
+  video_probe/     视频元数据与疑似 VFR 探测模块
+tests/             单元与集成测试（动态生成临时样本，不提交素材）
+scripts/           环境检查脚本
+workspace/         本地素材与输出（已加入 .gitignore，不提交）
+```
 
 ## License
 
