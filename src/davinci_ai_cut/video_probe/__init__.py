@@ -7,11 +7,19 @@
 # region 模块导出
 
 from davinci_ai_cut.video_probe.probe import (
+    IntervalBin,
     ProbeConfig,
+    PtsIntervalStats,
     VideoMetadata,
     probe_video,
 )
 
-__all__ = ["ProbeConfig", "VideoMetadata", "probe_video"]
+__all__ = [
+    "IntervalBin",
+    "ProbeConfig",
+    "PtsIntervalStats",
+    "VideoMetadata",
+    "probe_video",
+]
 
 # endregion

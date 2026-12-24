@@ -9,6 +9,22 @@ from __future__ import annotations
 
 from fractions import Fraction
 
+# region 常量与标准帧率
+
+# 面向 DaVinci Resolve 免费版常用时间线标准帧率集合（精确分数表示）
+STANDARD_FRAME_RATES: tuple[Fraction, ...] = (
+    Fraction(24000, 1001),
+    Fraction(24, 1),
+    Fraction(25, 1),
+    Fraction(30000, 1001),
+    Fraction(30, 1),
+    Fraction(50, 1),
+    Fraction(60000, 1001),
+    Fraction(60, 1),
+)
+
+# endregion
+
 # region 有理数解析与格式化
 
 
@@ -92,6 +108,46 @@ def relative_deviation(value: Fraction, reference: Fraction) -> Fraction:
     if reference <= 0:
         raise ValueError("基准值 reference 必须大于 0。")
     return abs(value - reference) / reference
+
+
+def match_standard_frame_rate(
+    candidate: Fraction,
+    *,
+    standards: tuple[Fraction, ...] = STANDARD_FRAME_RATES,
+    tolerance: Fraction = Fraction(5, 1000),
+) -> Fraction | None:
+    """
+    将候选帧率匹配到最近的标准时间线帧率。
+
+    参数:
+        - candidate: 由主导帧间隔计算得到的候选帧率（fps，严格大于 0）。
+        - standards: 标准帧率分数元组，默认使用 DaVinci Resolve 免费版常用 8 档。
+        - tolerance: 允许的最大相对偏差（精确 Fraction），默认 5/1000（0.5%）。
+
+    功能:
+        - 仅在候选帧率与最近标准帧率的相对偏差不超过 tolerance 时返回该标准帧率；
+          否则返回 None（表示无法归类到标准帧率）。
+    """
+    if candidate <= 0:
+        return None
+    if tolerance < 0:
+        raise ValueError("容差 tolerance 不能为负数。")
+    if not standards:
+        return None
+
+    best_rate: Fraction | None = None
+    best_dev: Fraction | None = None
+    for rate in standards:
+        if rate <= 0:
+            continue
+        dev = relative_deviation(candidate, rate)
+        if best_dev is None or dev < best_dev:
+            best_dev = dev
+            best_rate = rate
+
+    if best_rate is None or best_dev is None or best_dev > tolerance:
+        return None
+    return best_rate
 
 
 # endregion

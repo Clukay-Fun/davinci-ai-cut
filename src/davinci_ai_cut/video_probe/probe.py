@@ -2,9 +2,10 @@
 描述: 基于 ffprobe 的视频元数据探测与疑似可变帧率（VFR）检测模块。
 主要功能:
     - 读取时长、物理宽高、旋转角度、显示宽高、帧率（优先 avg_frame_rate，保留两个原始值）。
-    - 检测视频/音频编码与音频存在状态，过滤内嵌封面流（attached_pic）。
-    - 默认开启不解码数据包级深度 VFR 检测，按 PTS 排序后计算帧间隔偏差；支持关闭或限制扫描包数。
-    - 支持输出结构化 JSON（标准输出或文件），保护输入素材不被修改或覆盖。
+    - 读取音频编码、采样率、声道数及音视频起始时间（供后续 FCPXML 使用）。
+    - 默认开启不解码数据包级深度 VFR 检测，输出帧间隔分布并区分 cfr / mild_jitter / vfr / unknown。
+    - 根据主导帧间隔归类 timeline_frame_rate 至标准时间线帧率，无法判断时输出 None。
+    - PTS 缺失过多或有效数量不足时明确标明无法判断（unknown）。
 """
 
 from __future__ import annotations
@@ -12,10 +13,11 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from fractions import Fraction
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from davinci_ai_cut.common.errors import (
     ExternalToolError,
@@ -24,10 +26,13 @@ from davinci_ai_cut.common.errors import (
 )
 from davinci_ai_cut.common.time_math import (
     format_fraction,
+    match_standard_frame_rate,
     parse_positive_rational,
     parse_rational,
     relative_deviation,
 )
+
+VfrStatus = Literal["cfr", "mild_jitter", "vfr", "unknown"]
 
 # region 数据结构定义
 
@@ -41,8 +46,14 @@ class ProbeConfig:
         - vfr_ratio_threshold: avg_frame_rate 与 r_frame_rate 相对偏差阈值，默认 0.01（1%）。
         - deep_vfr: 是否开启包级深度 VFR 检测（不解码），默认 True。
         - max_packets: 深度检测最大扫描数据包数量；None 表示扫描全部数据包。
-        - pts_jitter_threshold: 相邻 PTS 间隔相对中位数偏差阈值，默认 0.08（8%）。
-        - pts_outlier_ratio_threshold: 异常间隔占比触发阈值，默认 0.0（任一间隔超限即提示）。
+        - mild_jitter_threshold: 轻微抖动相对中位数偏差阈值，默认 0.02（2%）。
+        - severe_vfr_threshold: 明显可变帧率相对中位数偏差阈值，默认 0.08（8%）。
+        - severe_outlier_ratio_threshold: 明显 VFR 异常间隔占比触发阈值，默认 0.0（任一超限即报）。
+        - min_pts_count: 深度判定所需最少有效 PTS 数量，默认 3。
+        - max_missing_pts_ratio: 深度判定允许的最大 PTS 缺失比例，默认 0.10（10%）。
+        - max_distribution_bins: 输出帧间隔频率分布的最大分箱数，默认 20。
+        - timeline_fps_tolerance: 归类标准时间线帧率允许的最大相对偏差，默认 0.005（0.5%）。
+        - dominant_interval_min_ratio: 主导帧间隔众数最小占比阈值，默认 0.50（50%）。
         - timeout: 单次 ffprobe 调用超时时间（秒），默认 60.0。
 
     功能:
@@ -52,8 +63,14 @@ class ProbeConfig:
     vfr_ratio_threshold: float = 0.01
     deep_vfr: bool = True
     max_packets: int | None = None
-    pts_jitter_threshold: float = 0.08
-    pts_outlier_ratio_threshold: float = 0.0
+    mild_jitter_threshold: float = 0.02
+    severe_vfr_threshold: float = 0.08
+    severe_outlier_ratio_threshold: float = 0.0
+    min_pts_count: int = 3
+    max_missing_pts_ratio: float = 0.10
+    max_distribution_bins: int = 20
+    timeline_fps_tolerance: float = 0.005
+    dominant_interval_min_ratio: float = 0.50
     timeout: float = 60.0
 
     def validate(self) -> None:
@@ -61,18 +78,92 @@ class ProbeConfig:
         校验配置参数合法性。
 
         功能:
-            - 拒绝负阈值、非正超时和小于 1 的包数上限。
+            - 拒绝负阈值、阈值倒挂、非法比例范围与非正超时/数量参数。
         """
         if self.vfr_ratio_threshold < 0:
             raise InputMediaError("vfr_ratio_threshold 不能为负数。")
-        if self.pts_jitter_threshold < 0:
-            raise InputMediaError("pts_jitter_threshold 不能为负数。")
-        if not 0 <= self.pts_outlier_ratio_threshold <= 1:
-            raise InputMediaError("pts_outlier_ratio_threshold 必须在 0 到 1 之间。")
+        if self.mild_jitter_threshold < 0:
+            raise InputMediaError("mild_jitter_threshold 不能为负数。")
+        if self.severe_vfr_threshold < self.mild_jitter_threshold:
+            raise InputMediaError("severe_vfr_threshold 不能小于 mild_jitter_threshold。")
+        if not 0 <= self.severe_outlier_ratio_threshold <= 1:
+            raise InputMediaError("severe_outlier_ratio_threshold 必须在 0 到 1 之间。")
         if self.max_packets is not None and self.max_packets < 1:
             raise InputMediaError("max_packets 必须为大于等于 1 的整数。")
+        if self.min_pts_count < 3:
+            raise InputMediaError("min_pts_count 必须为大于等于 3 的整数。")
+        if not 0 <= self.max_missing_pts_ratio <= 1:
+            raise InputMediaError("max_missing_pts_ratio 必须在 0 到 1 之间。")
+        if self.max_distribution_bins < 1:
+            raise InputMediaError("max_distribution_bins 必须为大于等于 1 的整数。")
+        if self.timeline_fps_tolerance < 0:
+            raise InputMediaError("timeline_fps_tolerance 不能为负数。")
+        if not 0 < self.dominant_interval_min_ratio <= 1:
+            raise InputMediaError("dominant_interval_min_ratio 必须在 (0, 1] 范围内。")
         if self.timeout <= 0:
             raise InputMediaError("timeout 必须大于 0。")
+
+
+@dataclass(frozen=True)
+class IntervalBin:
+    """
+    单个帧间隔分布分箱。
+
+    参数:
+        - interval: 帧间隔时长（秒），精确分数字符串。
+        - ticks: 若基于整型 pts 与 time_base 计算，记录整型 tick 差值；否则为 None。
+        - count: 该间隔出现次数。
+        - ratio: 占全部正间隔数的比例（精确分数字符串）。
+
+    功能:
+        - 清晰描述每种帧间隔的频次与占比。
+    """
+
+    interval: str
+    ticks: int | None
+    count: int
+    ratio: str
+
+
+@dataclass(frozen=True)
+class PtsIntervalStats:
+    """
+    数据包级 PTS 帧间隔统计与分布。
+
+    参数:
+        - time_base: 主视频流 time_base 分数字符串（基于 pts_time 回退计算时为 None）。
+        - valid_pts_count: 有效 PTS 数据包数量。
+        - missing_pts_count: 缺失/无效 PTS 数据包数量。
+        - interval_count: 排序后正间隔总数。
+        - duplicate_pts_count: 排序后重复 PTS 数量。
+        - min_interval: 最小正间隔（秒，精确分数）；无正间隔时为 None。
+        - median_interval: 中位数正间隔（秒，精确分数）；无正间隔时为 None。
+        - max_interval: 最大正间隔（秒，精确分数）；无正间隔时为 None。
+        - max_deviation_ratio: 最大正间隔相对中位数偏差（精确分数）；无法计算时为 None。
+        - mild_outlier_count: 偏差位于 (mild_jitter_threshold, severe_vfr_threshold] 的间隔数。
+        - severe_outlier_count: 偏差大于 severe_vfr_threshold 的间隔数。
+        - unique_interval_count: 不同正间隔值的总种类数。
+        - distribution_truncated: 分布列表是否因 max_distribution_bins 被截断。
+        - distribution: 按 interval 升序排列的分布分箱列表。
+
+    功能:
+        - 输出可审计的帧间隔分布数据，支撑轻微抖动与明显可变帧率区分。
+    """
+
+    time_base: str | None
+    valid_pts_count: int
+    missing_pts_count: int
+    interval_count: int
+    duplicate_pts_count: int
+    min_interval: str | None
+    median_interval: str | None
+    max_interval: str | None
+    max_deviation_ratio: str | None
+    mild_outlier_count: int
+    severe_outlier_count: int
+    unique_interval_count: int
+    distribution_truncated: bool
+    distribution: list[IntervalBin] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -89,15 +180,22 @@ class VideoMetadata:
         - display_width: 应用旋转后的显示宽度（像素）。
         - display_height: 应用旋转后的显示高度（像素）。
         - frame_rate: 规范帧率分数字符串（优先取 avg_frame_rate，无效时回退 r_frame_rate）。
+        - timeline_frame_rate: 根据帧间隔归类到标准时间线帧率的分数字符串；无法判断为 None。
         - avg_frame_rate: ffprobe 原始 avg_frame_rate 字段值。
         - r_frame_rate: ffprobe 原始 r_frame_rate 字段值。
         - video_codec: 主视频流编码名称。
+        - video_start_time: 主视频流起始时间（秒，精确分数字符串）；缺失为 None。
         - has_audio: 是否存在至少一条音频流。
         - audio_codec: 主音频流编码名称；无音频时为 None。
-        - suspected_vfr: 是否疑似可变帧率。
-        - deep_vfr_checked: 是否实际执行了数据包级深度 VFR 检测。
+        - audio_sample_rate: 主音频流采样率（Hz）；无音频或缺失时为 None。
+        - audio_channels: 主音频流声道数；无音频或缺失时为 None。
+        - audio_start_time: 主音频流起始时间（秒，精确分数字符串）；无音频或缺失为 None。
+        - vfr_status: 四态判定结果（cfr / mild_jitter / vfr / unknown）。
+        - suspected_vfr: 是否疑似明显可变帧率（仅 vfr_status == "vfr" 时为 True）。
+        - deep_vfr_checked: 是否实际执行了数据包级深度 VFR 扫描。
         - scanned_packets: 深度检测实际读取的视频数据包数量。
-        - vfr_reasons: 触发疑似 VFR 的原因明细列表。
+        - vfr_reasons: 触发判定（含轻微抖动、明显 VFR 或无法判断）的原因明细列表。
+        - pts_interval_stats: 帧间隔分布与统计；未执行深度检测时为 None。
 
     功能:
         - 提供跨模块稳定的结构化结果与 JSON 序列化方法。
@@ -111,15 +209,22 @@ class VideoMetadata:
     display_width: int
     display_height: int
     frame_rate: str
+    timeline_frame_rate: str | None
     avg_frame_rate: str | None
     r_frame_rate: str | None
     video_codec: str
+    video_start_time: str | None
     has_audio: bool
     audio_codec: str | None
+    audio_sample_rate: int | None
+    audio_channels: int | None
+    audio_start_time: str | None
+    vfr_status: VfrStatus
     suspected_vfr: bool
     deep_vfr_checked: bool
     scanned_packets: int
     vfr_reasons: list[str] = field(default_factory=list)
+    pts_interval_stats: PtsIntervalStats | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """
@@ -233,6 +338,56 @@ def _select_main_audio_stream(streams: list[dict[str, Any]]) -> dict[str, Any] |
     return None
 
 
+def _parse_positive_int(raw: Any) -> int | None:
+    """
+    解析严格大于零的整数（兼容 ffprobe 字符串数字如 "48000"）。
+
+    参数:
+        - raw: 原始字段值。
+
+    功能:
+        - 排除布尔值、非整数与非正值，解析失败返回 None。
+    """
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw > 0 else None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            value = int(text)
+            return value if value > 0 else None
+        except ValueError:
+            return None
+    return None
+
+
+def _extract_start_time(stream: dict[str, Any] | None) -> str | None:
+    """
+    提取媒体流的精确起始时间（秒，允许 0 或负值）。
+
+    参数:
+        - stream: 视频流或音频流字典；可为 None。
+
+    功能:
+        - 优先使用整型 start_pts * time_base 精确计算。
+        - 缺失时回退解析 start_time；均无效时返回 None。
+    """
+    if stream is None:
+        return None
+    time_base = parse_positive_rational(stream.get("time_base"))
+    start_pts = stream.get("start_pts")
+    if time_base is not None and isinstance(start_pts, int) and not isinstance(start_pts, bool):
+        return format_fraction(Fraction(start_pts, 1) * time_base)
+
+    parsed_start = parse_rational(stream.get("start_time"))
+    if parsed_start is not None:
+        return format_fraction(parsed_start)
+    return None
+
+
 def _extract_rotation(video_stream: dict[str, Any]) -> int:
     """
     提取主视频流的旋转角度（整数度）。
@@ -343,15 +498,15 @@ def _extract_frame_rates(
 
 # endregion
 
-# region 深度 VFR 检测
+# region 深度 VFR 检测与帧率归类
 
 
-def _extract_packet_pts_seconds(
+def _extract_packet_pts(
     packets: list[dict[str, Any]],
     time_base: Fraction | None,
-) -> list[Fraction]:
+) -> tuple[list[tuple[Fraction, int | None]], int, bool]:
     """
-    从数据包列表中提取精确 PTS（秒）。
+    从数据包列表中提取精确 PTS（秒）及可选整型 tick 值。
 
     参数:
         - packets: ffprobe 返回的数据包字典列表。
@@ -359,20 +514,29 @@ def _extract_packet_pts_seconds(
 
     功能:
         - 优先使用整型 pts * time_base，避免 pts_time 小数四舍五入抖动。
-        - 缺失整型 pts 或 time_base 时回退解析 pts_time。
+        - 缺失整型 pts 或 time_base 时回退解析 pts_time（ticks 记为 None）。
+        - 统计缺失/无效 PTS 数据包数量，并标识是否全部使用整型 pts。
     """
-    pts_values: list[Fraction] = []
+    items: list[tuple[Fraction, int | None]] = []
+    missing_count = 0
+    all_integer_pts = time_base is not None
+
     for pkt in packets:
         if not isinstance(pkt, dict):
+            missing_count += 1
             continue
         raw_pts = pkt.get("pts")
         if time_base is not None and isinstance(raw_pts, int) and not isinstance(raw_pts, bool):
-            pts_values.append(Fraction(raw_pts, 1) * time_base)
+            items.append((Fraction(raw_pts, 1) * time_base, raw_pts))
             continue
         parsed_pts_time = parse_rational(pkt.get("pts_time"))
         if parsed_pts_time is not None:
-            pts_values.append(parsed_pts_time)
-    return pts_values
+            all_integer_pts = False
+            items.append((parsed_pts_time, None))
+        else:
+            missing_count += 1
+
+    return items, missing_count, all_integer_pts and bool(items)
 
 
 def _median_fraction(sorted_values: list[Fraction]) -> Fraction:
@@ -392,70 +556,271 @@ def _median_fraction(sorted_values: list[Fraction]) -> Fraction:
     return (sorted_values[mid - 1] + sorted_values[mid]) / 2
 
 
-def _analyze_pts_intervals(
-    pts_values: list[Fraction],
-    has_b_frames: int,
-    truncated_by_limit: bool,
-    jitter_threshold: float,
-    outlier_ratio_threshold: float,
-) -> list[str]:
+def _build_distribution(
+    delta_pairs: list[tuple[Fraction, int | None]],
+    max_bins: int,
+) -> tuple[list[IntervalBin], int, bool]:
     """
-    按 PTS 排序后分析帧间隔稳定性，识别疑似可变帧率。
+    构建正帧间隔的频率分布分箱。
 
     参数:
-        - pts_values: 数据包级 PTS 列表（单位：秒，精确 Fraction）。
-        - has_b_frames: 主视频流声明的 B 帧重排深度。
-        - truncated_by_limit: 是否因 max_packets 限制截断了读取。
-        - jitter_threshold: 相对中位数间隔的偏差阈值。
-        - outlier_ratio_threshold: 异常间隔占比触发阈值。
+        - delta_pairs: (interval_seconds, tick_delta) 列表。
+        - max_bins: 最大保留分箱数。
 
     功能:
-        - 先按 PTS 升序排序，避免 B 帧解码顺序导致负间隔误判。
-        - 当因 max_packets 截断且存在 B 帧时，剔除末尾 has_b_frames 个 PTS 点以消除边界空洞。
-        - 检测重复 PTS 与偏离中位数超过阈值的帧间隔。
+        - 统计各唯一间隔出现次数，超出 max_bins 时保留频次最高的 top-N。
+        - 最终按 interval 升序输出，ratio 使用精确分数字符串。
     """
-    if len(pts_values) < 3:
-        return []
+    total = len(delta_pairs)
+    if total == 0:
+        return [], 0, False
 
-    ordered = sorted(pts_values)
+    counts = Counter(delta_pairs)
+    unique_count = len(counts)
+    truncated = unique_count > max_bins
+
+    selected = counts.most_common(max_bins) if truncated else list(counts.items())
+    selected.sort(key=lambda entry: entry[0][0])
+
+    bins = [
+        IntervalBin(
+            interval=format_fraction(interval),
+            ticks=ticks,
+            count=count,
+            ratio=format_fraction(Fraction(count, total)),
+        )
+        for (interval, ticks), count in selected
+    ]
+    return bins, unique_count, truncated
+
+
+def _infer_timeline_frame_rate(
+    positive_deltas: list[Fraction],
+    config: ProbeConfig,
+) -> str | None:
+    """
+    根据正帧间隔分布归类标准时间线帧率。
+
+    参数:
+        - positive_deltas: 正帧间隔列表（单位：秒，精确 Fraction）。
+        - config: 探测配置。
+
+    功能:
+        - 至少需要 2 个正间隔；取出现频次最高的间隔作为主导间隔。
+        - 若主导间隔占比低于 dominant_interval_min_ratio，返回 None。
+        - 将 1 / dominant_interval 按 timeline_fps_tolerance 匹配至标准帧率。
+    """
+    if len(positive_deltas) < 2:
+        return None
+
+    counter = Counter(positive_deltas)
+    dominant_interval, dominant_count = counter.most_common(1)[0]
+    if dominant_interval <= 0:
+        return None
+
+    dominant_ratio = Fraction(dominant_count, len(positive_deltas))
+    if dominant_ratio < Fraction(str(config.dominant_interval_min_ratio)):
+        return None
+
+    candidate_fps = Fraction(1, 1) / dominant_interval
+    matched = match_standard_frame_rate(
+        candidate_fps,
+        tolerance=Fraction(str(config.timeline_fps_tolerance)),
+    )
+    return format_fraction(matched) if matched is not None else None
+
+
+def _analyze_pts_intervals(
+    pts_entries: list[tuple[Fraction, int | None]],
+    *,
+    scanned_packets: int,
+    missing_pts_count: int,
+    time_base_str: str | None,
+    has_b_frames: int,
+    truncated_by_limit: bool,
+    config: ProbeConfig,
+) -> tuple[VfrStatus, list[str], PtsIntervalStats, str | None]:
+    """
+    按 PTS 排序后分析帧间隔分布，区分 cfr / mild_jitter / vfr / unknown。
+
+    参数:
+        - pts_entries: (pts_seconds, raw_pts) 列表。
+        - scanned_packets: 扫描到的总数据包数量。
+        - missing_pts_count: 缺失/无效 PTS 的数据包数量。
+        - time_base_str: 全部采用整型 pts 时记录原始 time_base，否则为 None。
+        - has_b_frames: 主视频流声明的 B 帧重排深度。
+        - truncated_by_limit: 是否因 max_packets 限制截断了读取。
+        - config: 探测配置。
+
+    功能:
+        - PTS 缺失率超阈值或有效点数不足时标明 unknown 并给出中文原因。
+        - 先按 PTS 升序排序，避免 B 帧解码顺序误判；截断且含 B 帧时剔除末尾重排点。
+        - 输出完整帧间隔统计、频率分布与归类后的 timeline_frame_rate。
+    """
+    valid_count = len(pts_entries)
+    ordered = sorted(pts_entries, key=lambda entry: entry[0])
     if truncated_by_limit and has_b_frames > 0 and len(ordered) - has_b_frames >= 3:
         ordered = ordered[:-has_b_frames]
 
-    reasons: list[str] = []
+    delta_pairs: list[tuple[Fraction, int | None]] = []
     positive_deltas: list[Fraction] = []
     duplicate_count = 0
-
     for idx in range(len(ordered) - 1):
-        delta = ordered[idx + 1] - ordered[idx]
-        if delta == 0:
+        cur_pts, cur_tick = ordered[idx]
+        nxt_pts, nxt_tick = ordered[idx + 1]
+        delta_sec = nxt_pts - cur_pts
+        if delta_sec == 0:
             duplicate_count += 1
-        elif delta > 0:
-            positive_deltas.append(delta)
+        elif delta_sec > 0:
+            tick_delta = (
+                nxt_tick - cur_tick if cur_tick is not None and nxt_tick is not None else None
+            )
+            delta_pairs.append((delta_sec, tick_delta))
+            positive_deltas.append(delta_sec)
+
+    bins, unique_count, dist_truncated = _build_distribution(
+        delta_pairs,
+        config.max_distribution_bins,
+    )
+
+    if scanned_packets == 0:
+        stats = PtsIntervalStats(
+            time_base=time_base_str,
+            valid_pts_count=valid_count,
+            missing_pts_count=missing_pts_count,
+            interval_count=0,
+            duplicate_pts_count=0,
+            min_interval=None,
+            median_interval=None,
+            max_interval=None,
+            max_deviation_ratio=None,
+            mild_outlier_count=0,
+            severe_outlier_count=0,
+            unique_interval_count=0,
+            distribution_truncated=False,
+            distribution=[],
+        )
+        return "unknown", ["无法判断：未读取到任何视频数据包"], stats, None
+
+    missing_ratio = Fraction(missing_pts_count, scanned_packets)
+    insufficient_reasons: list[str] = []
+    if missing_ratio > Fraction(str(config.max_missing_pts_ratio)):
+        insufficient_reasons.append(
+            f"无法判断：数据包 PTS 缺失 {missing_pts_count}/{scanned_packets}"
+            f"（占比 {float(missing_ratio):.2%}，超过阈值 {config.max_missing_pts_ratio:.2%}）"
+        )
+    if valid_count < config.min_pts_count:
+        insufficient_reasons.append(
+            f"无法判断：有效 PTS 数量为 {valid_count}，少于最小要求 {config.min_pts_count}"
+        )
+
+    sorted_deltas = sorted(positive_deltas)
+    min_interval_str = format_fraction(sorted_deltas[0]) if sorted_deltas else None
+    max_interval_str = format_fraction(sorted_deltas[-1]) if sorted_deltas else None
+    median_interval = _median_fraction(sorted_deltas) if sorted_deltas else None
+    median_interval_str = format_fraction(median_interval) if median_interval is not None else None
+
+    if insufficient_reasons or len(positive_deltas) < 2 or median_interval is None:
+        if not insufficient_reasons and duplicate_count > 0:
+            stats = PtsIntervalStats(
+                time_base=time_base_str,
+                valid_pts_count=valid_count,
+                missing_pts_count=missing_pts_count,
+                interval_count=len(positive_deltas),
+                duplicate_pts_count=duplicate_count,
+                min_interval=min_interval_str,
+                median_interval=median_interval_str,
+                max_interval=max_interval_str,
+                max_deviation_ratio=None,
+                mild_outlier_count=0,
+                severe_outlier_count=0,
+                unique_interval_count=unique_count,
+                distribution_truncated=dist_truncated,
+                distribution=bins,
+            )
+            return (
+                "vfr",
+                [
+                    f"数据包 PTS 排序后检测到 {duplicate_count} 处重复时间戳，"
+                    f"且正帧间隔不足（{len(positive_deltas)} 个）"
+                ],
+                stats,
+                None,
+            )
+        if not insufficient_reasons:
+            insufficient_reasons.append(
+                f"无法判断：有效正帧间隔数量为 {len(positive_deltas)}，少于最小要求 2"
+            )
+        stats = PtsIntervalStats(
+            time_base=time_base_str,
+            valid_pts_count=valid_count,
+            missing_pts_count=missing_pts_count,
+            interval_count=len(positive_deltas),
+            duplicate_pts_count=duplicate_count,
+            min_interval=min_interval_str,
+            median_interval=median_interval_str,
+            max_interval=max_interval_str,
+            max_deviation_ratio=None,
+            mild_outlier_count=0,
+            severe_outlier_count=0,
+            unique_interval_count=unique_count,
+            distribution_truncated=dist_truncated,
+            distribution=bins,
+        )
+        return "unknown", insufficient_reasons, stats, None
+
+    mild_frac = Fraction(str(config.mild_jitter_threshold))
+    severe_frac = Fraction(str(config.severe_vfr_threshold))
+    deviations = [relative_deviation(delta, median_interval) for delta in positive_deltas]
+    max_dev = max(deviations)
+    severe_count = sum(1 for dev in deviations if dev > severe_frac)
+    mild_count = sum(1 for dev in deviations if mild_frac < dev <= severe_frac)
+    severe_ratio = severe_count / len(positive_deltas)
+
+    stats = PtsIntervalStats(
+        time_base=time_base_str,
+        valid_pts_count=valid_count,
+        missing_pts_count=missing_pts_count,
+        interval_count=len(positive_deltas),
+        duplicate_pts_count=duplicate_count,
+        min_interval=min_interval_str,
+        median_interval=median_interval_str,
+        max_interval=max_interval_str,
+        max_deviation_ratio=format_fraction(max_dev),
+        mild_outlier_count=mild_count,
+        severe_outlier_count=severe_count,
+        unique_interval_count=unique_count,
+        distribution_truncated=dist_truncated,
+        distribution=bins,
+    )
+
+    timeline_fps = _infer_timeline_frame_rate(positive_deltas, config)
+    reasons: list[str] = []
+    status: VfrStatus = "cfr"
 
     if duplicate_count > 0:
+        status = "vfr"
         reasons.append(f"数据包 PTS 排序后检测到 {duplicate_count} 处重复时间戳")
 
-    if len(positive_deltas) < 2:
-        return reasons
-
-    baseline = _median_fraction(sorted(positive_deltas))
-    if baseline <= 0:
-        return reasons
-
-    threshold_frac = Fraction(str(jitter_threshold))
-    deviations = [relative_deviation(delta, baseline) for delta in positive_deltas]
-    outlier_count = sum(1 for dev in deviations if dev > threshold_frac)
-    outlier_ratio = outlier_count / len(positive_deltas)
-    max_dev = max(deviations)
-
-    if outlier_count > 0 and outlier_ratio >= outlier_ratio_threshold:
+    if severe_count > 0 and severe_ratio >= config.severe_outlier_ratio_threshold:
+        status = "vfr"
         reasons.append(
-            "数据包 PTS 间隔抖动超阈值："
-            f"异常 {outlier_count}/{len(positive_deltas)} "
-            f"（占比 {outlier_ratio:.2%}，最大相对偏差 {float(max_dev):.2%}，"
-            f"阈值 {jitter_threshold:.2%}，中位间隔 {format_fraction(baseline)} 秒）"
+            "检测到明显可变帧率间隔："
+            f"偏差>{config.severe_vfr_threshold:.2%} 共 {severe_count}/{len(positive_deltas)}"
+            f"（占比 {severe_ratio:.2%}，最大相对偏差 {float(max_dev):.2%}，"
+            f"中位间隔 {format_fraction(median_interval)} 秒）"
         )
-    return reasons
+    elif mild_count > 0 or severe_count > 0:
+        if status == "cfr":
+            status = "mild_jitter"
+        affected = mild_count + severe_count
+        reasons.append(
+            "检测到轻微帧间隔抖动："
+            f"偏差>{config.mild_jitter_threshold:.2%} 共 {affected}/{len(positive_deltas)}"
+            f"（最大相对偏差 {float(max_dev):.2%}，中位间隔 {format_fraction(median_interval)} 秒）"
+        )
+
+    return status, reasons, stats, timeline_fps
 
 
 def _probe_video_packets(
@@ -503,7 +868,7 @@ def _detect_header_vfr(
     ratio_threshold: float,
 ) -> list[str]:
     """
-    基于流头帧率字段判断是否疑似可变帧率。
+    基于流头帧率字段判断是否明显可变帧率。
 
     参数:
         - avg_str: 原始 avg_frame_rate 字符串。
@@ -531,7 +896,7 @@ def _detect_header_vfr(
 
 def probe_video(input_path: str | Path, config: ProbeConfig | None = None) -> VideoMetadata:
     """
-    探测单个视频文件的元数据与疑似 VFR 状态。
+    探测单个视频文件的元数据、帧间隔分布及 VFR 状态。
 
     参数:
         - input_path: 输入视频路径。
@@ -539,7 +904,7 @@ def probe_video(input_path: str | Path, config: ProbeConfig | None = None) -> Vi
 
     功能:
         - 校验路径与配置参数。
-        - 读取流元数据、旋转角度、显示宽高、编码、音频存在性与帧率。
+        - 读取流元数据、旋转角度、显示宽高、编码、帧率、音频采样率/声道数与音视频起始时间。
         - 结合流头帧率对比及可选数据包级 PTS 排序间隔分析生成 VideoMetadata。
     """
     cfg = config or ProbeConfig()
@@ -583,6 +948,7 @@ def probe_video(input_path: str | Path, config: ProbeConfig | None = None) -> Vi
     display_width, display_height = _compute_display_size(raw_width, raw_height, rotation)
     duration = _extract_duration(video_stream, fmt)
     frame_rate, avg_str, r_str = _extract_frame_rates(video_stream)
+    video_start_time = _extract_start_time(video_stream)
 
     has_audio = audio_stream is not None
     audio_codec = (
@@ -590,8 +956,19 @@ def probe_video(input_path: str | Path, config: ProbeConfig | None = None) -> Vi
         if audio_stream is not None and audio_stream.get("codec_name")
         else None
     )
+    audio_sample_rate = (
+        _parse_positive_int(audio_stream.get("sample_rate")) if audio_stream is not None else None
+    )
+    audio_channels = (
+        _parse_positive_int(audio_stream.get("channels")) if audio_stream is not None else None
+    )
+    audio_start_time = _extract_start_time(audio_stream)
 
-    vfr_reasons = _detect_header_vfr(avg_str, r_str, cfg.vfr_ratio_threshold)
+    header_reasons = _detect_header_vfr(avg_str, r_str, cfg.vfr_ratio_threshold)
+    vfr_reasons = list(header_reasons)
+    vfr_status: VfrStatus = "vfr" if header_reasons else "unknown"
+    timeline_frame_rate: str | None = None
+    interval_stats: PtsIntervalStats | None = None
 
     deep_vfr_checked = False
     scanned_packets = 0
@@ -604,18 +981,27 @@ def probe_video(input_path: str | Path, config: ProbeConfig | None = None) -> Vi
         deep_vfr_checked = True
 
         time_base = parse_positive_rational(video_stream.get("time_base"))
-        pts_values = _extract_packet_pts_seconds(packets, time_base)
+        pts_entries, missing_pts_count, all_int_pts = _extract_packet_pts(packets, time_base)
+        time_base_str = (
+            format_fraction(time_base) if all_int_pts and time_base is not None else None
+        )
         has_b_frames = max(0, int(video_stream.get("has_b_frames") or 0))
         truncated = cfg.max_packets is not None and scanned_packets >= cfg.max_packets
-        vfr_reasons.extend(
-            _analyze_pts_intervals(
-                pts_values=pts_values,
-                has_b_frames=has_b_frames,
-                truncated_by_limit=truncated,
-                jitter_threshold=cfg.pts_jitter_threshold,
-                outlier_ratio_threshold=cfg.pts_outlier_ratio_threshold,
-            )
+
+        deep_status, deep_reasons, interval_stats, timeline_frame_rate = _analyze_pts_intervals(
+            pts_entries=pts_entries,
+            scanned_packets=scanned_packets,
+            missing_pts_count=missing_pts_count,
+            time_base_str=time_base_str,
+            has_b_frames=has_b_frames,
+            truncated_by_limit=truncated,
+            config=cfg,
         )
+        vfr_reasons.extend(deep_reasons)
+        # 流头已明显不一致时保持 vfr，避免因深度 PTS 不足掩盖已知异常
+        vfr_status = "vfr" if header_reasons else deep_status
+    elif not header_reasons:
+        vfr_reasons.append("无法判断：已关闭深度 PTS 检测，仅靠流头无法排除可变帧率")
 
     return VideoMetadata(
         path=str(path),
@@ -626,15 +1012,22 @@ def probe_video(input_path: str | Path, config: ProbeConfig | None = None) -> Vi
         display_width=display_width,
         display_height=display_height,
         frame_rate=format_fraction(frame_rate),
+        timeline_frame_rate=timeline_frame_rate,
         avg_frame_rate=avg_str,
         r_frame_rate=r_str,
         video_codec=video_codec,
+        video_start_time=video_start_time,
         has_audio=has_audio,
         audio_codec=audio_codec,
-        suspected_vfr=bool(vfr_reasons),
+        audio_sample_rate=audio_sample_rate,
+        audio_channels=audio_channels,
+        audio_start_time=audio_start_time,
+        vfr_status=vfr_status,
+        suspected_vfr=vfr_status == "vfr",
         deep_vfr_checked=deep_vfr_checked,
         scanned_packets=scanned_packets,
         vfr_reasons=vfr_reasons,
+        pts_interval_stats=interval_stats,
     )
 
 

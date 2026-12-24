@@ -13,18 +13,22 @@ from davinci_ai_cut.common.errors import (
     OutputConflictError,
 )
 from davinci_ai_cut.common.time_math import (
+    STANDARD_FRAME_RATES,
     format_fraction,
+    match_standard_frame_rate,
     parse_positive_rational,
     parse_rational,
     relative_deviation,
 )
 
 __all__ = [
+    "STANDARD_FRAME_RATES",
     "DavinciAiCutError",
     "ExternalToolError",
     "InputMediaError",
     "OutputConflictError",
     "format_fraction",
+    "match_standard_frame_rate",
     "parse_positive_rational",
     "parse_rational",
     "relative_deviation",

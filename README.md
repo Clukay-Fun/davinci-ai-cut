@@ -7,13 +7,15 @@
 按照 [AGENTS.md](AGENTS.md) 约定顺序推进，做到哪个模块建哪个目录：
 
 1. `video_probe`：**已实现**（CLI 子命令 `probe`）
-2. `video_transcribe`：未开始（计划使用 `mlx-whisper`）
-3. `silence_report`：未开始
-4. `fcpxml_builder`：未开始（完成后暂停实测）
-5. `subtitle_align`：未开始（完成后暂停实测）
-6. `cover_extract`：未开始
-7. `reference_analyze`：未开始
-8. `video_review`：未开始（完成后暂停实测）
+2. `video_transcribe`：未开始（计划使用 `mlx-whisper` 并启用逐词时间戳；用同一段素材对比 `mlx-whisper` 与旧项目 SenseVoice 后由用户确认）
+3. `silence_report`：未开始（计划用 Python 重写 `Media Workspace` 的 `core/silence.ts` 算法并同步迁移对应测试用例）
+4. `fcpxml_builder`：未开始（完成后暂停实测；计划参考 `protectCaptionSpeechRanges` 用转写时间戳保护语音区间，并同时输出按剪切后时间线重算的 `.srt`）
+5. `subtitle_align`：未开始（完成后暂停实测；计划参考 `core/transcribe.ts` 与 `core/align.ts` 算法并同步迁移对应测试用例）
+6. `cover_extract`：未开始（计划参考 `core/daily-cover.ts` 候选帧清晰度/动作量打分算法并同步迁移对应测试用例）
+7. `reference_analyze`：未开始（计划参考 `compare` 中的场景切点检测与响度包络相关算法并同步迁移对应测试用例）
+8. `video_review`：未开始（完成后暂停实测；放弃工程几何断言，仅借鉴安全区比例、挡脸阈值与抽帧查重影经验）
+
+迁移约定：每次迁移算法时同步迁移对应测试用例；不迁移网页工作台和渲染管线。
 
 ## 环境要求
 
@@ -63,9 +65,17 @@ uv run python -m davinci_ai_cut.video_probe /path/to/video.mp4
 - `rotation`：旋转角度（优先读取 `Display Matrix`，缺失时回退 `tags.rotate`；无旋转为 `0`）
 - `display_width` / `display_height`：应用旋转角度后的显示宽高（暂未对非 `1:1` SAR 做缩放）
 - `frame_rate`：规范帧率分数字符串（优先取 `avg_frame_rate`，无效时回退 `r_frame_rate`）
+- `timeline_frame_rate`：根据主导帧间隔归类到标准时间线帧率的分数字符串（`24000/1001`、`24/1`、`25/1`、`30000/1001`、`30/1`、`50/1`、`60000/1001`、`60/1`）；无可靠帧间隔或无法归类时为 `null`
 - `avg_frame_rate` / `r_frame_rate`：`ffprobe` 返回的两个原始值
-- `video_codec` / `audio_codec` / `has_audio`：主视频/音频流编码及音频存在状态（跳过 `attached_pic` 封面流）
-- `suspected_vfr` / `deep_vfr_checked` / `scanned_packets` / `vfr_reasons`：疑似可变帧率检测结果与原因明细；计算帧间隔前先按 PTS 排序，避免 B 帧解码顺序误判
+- `video_codec` / `video_start_time`：主视频流编码与起始时间（精确分数秒）
+- `has_audio` / `audio_codec` / `audio_sample_rate` / `audio_channels` / `audio_start_time`：主音频流信息（跳过 `attached_pic` 封面流；无音频或缺失为 `null`）
+- `vfr_status`：`cfr` / `mild_jitter`（轻微抖动）/ `vfr`（明显可变帧率）/ `unknown`（PTS 缺失过多、数量不足或关闭深度检测无法判断）
+- `suspected_vfr`：仅在 `vfr_status == "vfr"` 时为 `true`
+- `deep_vfr_checked` / `scanned_packets` / `vfr_reasons` / `pts_interval_stats`：深度扫描状态、判定原因明细与帧间隔分布（含 `time_base`、`min`/`median`/`max` 间隔、偏差、轻微/明显异常计数及 `distribution` 分箱）；计算帧间隔前先按 PTS 排序，避免 B 帧解码顺序误判
+
+已知待办（Issue）：
+
+- `--max-packets` 恰好等于视频总包数时可能多剔除末尾 `has_b_frames` 个点，以及金字塔 B 帧/多级重排边界问题，暂缓在后续单独处理。
 
 ## 开发与检查
 

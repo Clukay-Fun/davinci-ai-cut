@@ -56,16 +56,52 @@ def configure_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         help="限制深度 VFR 检测扫描的数据包数量（默认不限制，扫描全部数据包）",
     )
     parser.add_argument(
-        "--pts-jitter-threshold",
+        "--mild-jitter-threshold",
         type=float,
-        default=0.08,
-        help="PTS 相邻间隔相对中位数偏差阈值（默认：0.08）",
+        default=0.02,
+        help="轻微帧间隔抖动相对中位数偏差阈值（默认：0.02）",
     )
     parser.add_argument(
-        "--pts-outlier-ratio",
+        "--severe-vfr-threshold",
+        type=float,
+        default=0.08,
+        help="明显可变帧率相对中位数偏差阈值（默认：0.08）",
+    )
+    parser.add_argument(
+        "--severe-outlier-ratio",
         type=float,
         default=0.0,
-        help="触发疑似 VFR 的异常间隔占比阈值，范围 0~1（默认：0.0）",
+        help="触发明显 VFR 的异常间隔占比阈值，范围 0~1（默认：0.0）",
+    )
+    parser.add_argument(
+        "--min-pts-count",
+        type=int,
+        default=3,
+        help="深度检测判定所需最少有效 PTS 数量（默认：3）",
+    )
+    parser.add_argument(
+        "--max-missing-pts-ratio",
+        type=float,
+        default=0.10,
+        help="允许的最大 PTS 缺失比例，超出则标明无法判断（默认：0.10）",
+    )
+    parser.add_argument(
+        "--max-distribution-bins",
+        type=int,
+        default=20,
+        help="帧间隔分布最多输出的分箱数量（默认：20）",
+    )
+    parser.add_argument(
+        "--timeline-fps-tolerance",
+        type=float,
+        default=0.005,
+        help="归类标准时间线帧率允许的最大相对偏差（默认：0.005）",
+    )
+    parser.add_argument(
+        "--dominant-interval-min-ratio",
+        type=float,
+        default=0.50,
+        help="归类标准时间线帧率所需主导间隔最小占比（默认：0.50）",
     )
     parser.add_argument(
         "--timeout",
@@ -90,8 +126,14 @@ def run_probe_command(args: argparse.Namespace) -> int:
         vfr_ratio_threshold=args.vfr_threshold,
         deep_vfr=not args.no_deep_vfr,
         max_packets=args.max_packets,
-        pts_jitter_threshold=args.pts_jitter_threshold,
-        pts_outlier_ratio_threshold=args.pts_outlier_ratio,
+        mild_jitter_threshold=args.mild_jitter_threshold,
+        severe_vfr_threshold=args.severe_vfr_threshold,
+        severe_outlier_ratio_threshold=args.severe_outlier_ratio,
+        min_pts_count=args.min_pts_count,
+        max_missing_pts_ratio=args.max_missing_pts_ratio,
+        max_distribution_bins=args.max_distribution_bins,
+        timeline_fps_tolerance=args.timeline_fps_tolerance,
+        dominant_interval_min_ratio=args.dominant_interval_min_ratio,
         timeout=args.timeout,
     )
     metadata = probe_video(args.input, config=config)

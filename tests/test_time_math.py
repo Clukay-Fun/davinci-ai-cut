@@ -12,6 +12,7 @@ import pytest
 
 from davinci_ai_cut.common.time_math import (
     format_fraction,
+    match_standard_frame_rate,
     parse_positive_rational,
     parse_rational,
     relative_deviation,
@@ -93,6 +94,46 @@ def test_relative_deviation() -> None:
     assert relative_deviation(Fraction(31, 1), Fraction(30, 1)) == Fraction(1, 30)
     with pytest.raises(ValueError, match="基准值"):
         relative_deviation(Fraction(1, 1), Fraction(0, 1))
+
+
+@pytest.mark.parametrize(
+    ("candidate", "expected"),
+    [
+        (Fraction(24000, 1001), Fraction(24000, 1001)),
+        (Fraction(24, 1), Fraction(24, 1)),
+        (Fraction(25, 1), Fraction(25, 1)),
+        (Fraction(30000, 1001), Fraction(30000, 1001)),
+        (Fraction(30, 1), Fraction(30, 1)),
+        (Fraction(3001, 100), Fraction(30, 1)),
+        (Fraction(50, 1), Fraction(50, 1)),
+        (Fraction(60000, 1001), Fraction(60000, 1001)),
+        (Fraction(60, 1), Fraction(60, 1)),
+        (Fraction(15, 1), None),
+        (Fraction(0, 1), None),
+    ],
+)
+def test_match_standard_frame_rate(
+    candidate: Fraction,
+    expected: Fraction | None,
+) -> None:
+    """
+    验证 match_standard_frame_rate 正确区分近邻标准帧率并拒绝非标帧率。
+
+    功能:
+        - 确认 30000/1001 与 30/1 精确区分，15/1 与非正值返回 None。
+    """
+    assert match_standard_frame_rate(candidate) == expected
+
+
+def test_match_standard_frame_rate_negative_tolerance() -> None:
+    """
+    验证容差为负数时抛出 ValueError。
+
+    功能:
+        - 覆盖非法容差异常路径。
+    """
+    with pytest.raises(ValueError, match="容差"):
+        match_standard_frame_rate(Fraction(30, 1), tolerance=Fraction(-1, 1000))
 
 
 # endregion

@@ -25,7 +25,6 @@ packages = ["src/davinci_ai_cut"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
 
 [tool.ruff]
 target-version = "py312"

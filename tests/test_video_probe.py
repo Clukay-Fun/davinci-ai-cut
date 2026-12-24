@@ -43,12 +43,20 @@ def _build_base_probe_payload(
     has_attached_pic: bool = False,
     has_b_frames: int = 0,
     video_index: int = 0,
+    time_base: str = "1/30000",
+    video_start_pts: int | None = 0,
+    video_start_time: str = "0.000000",
+    audio_sample_rate: str = "48000",
+    audio_channels: int = 2,
+    audio_start_pts: int | None = 321,
+    audio_start_time: str = "0.006687",
+    audio_time_base: str = "1/48000",
 ) -> dict[str, Any]:
     """
     构造用于单元测试的模拟 ffprobe 元数据 JSON 字典。
 
     功能:
-        - 按需组合封面流、视频流、旋转元数据及音频流。
+        - 按需组合封面流、视频流、旋转元数据及音频流（含采样率、声道数与起始时间）。
     """
     streams: list[dict[str, Any]] = []
     if has_attached_pic:
@@ -72,12 +80,15 @@ def _build_base_probe_payload(
         "height": height,
         "avg_frame_rate": avg_frame_rate,
         "r_frame_rate": r_frame_rate,
-        "time_base": "1/30000",
+        "time_base": time_base,
+        "start_time": video_start_time,
         "duration_ts": 30030,
         "duration": "1.001000",
         "has_b_frames": has_b_frames,
         "disposition": {"attached_pic": 0},
     }
+    if video_start_pts is not None:
+        video_stream["start_pts"] = video_start_pts
     if side_data_list is not None:
         video_stream["side_data_list"] = side_data_list
     if tags is not None:
@@ -85,13 +96,18 @@ def _build_base_probe_payload(
     streams.append(video_stream)
 
     if has_audio:
-        streams.append(
-            {
-                "index": video_index + 1,
-                "codec_type": "audio",
-                "codec_name": "aac",
-            }
-        )
+        audio_stream: dict[str, Any] = {
+            "index": video_index + 1,
+            "codec_type": "audio",
+            "codec_name": "aac",
+            "sample_rate": audio_sample_rate,
+            "channels": audio_channels,
+            "time_base": audio_time_base,
+            "start_time": audio_start_time,
+        }
+        if audio_start_pts is not None:
+            audio_stream["start_pts"] = audio_start_pts
+        streams.append(audio_stream)
     return {"streams": streams, "format": {"duration": "1.001000"}}
 
 
@@ -156,9 +172,17 @@ def test_probe_unit_avg_frame_rate_priority_and_raw_values(
     assert meta.frame_rate == "2997/100"
     assert meta.avg_frame_rate == "2997/100"
     assert meta.r_frame_rate == "30/1"
+    assert meta.timeline_frame_rate is None
+    assert meta.vfr_status == "unknown"
     assert meta.suspected_vfr is False
     assert meta.deep_vfr_checked is False
     assert meta.scanned_packets == 0
+    assert meta.pts_interval_stats is None
+    assert meta.audio_sample_rate == 48000
+    assert meta.audio_channels == 2
+    assert meta.video_start_time == "0/1"
+    assert meta.audio_start_time == "107/16000"
+    assert any("无法判断" in r for r in meta.vfr_reasons)
 
 
 def test_probe_unit_fallback_r_frame_rate_when_avg_zero(
@@ -312,6 +336,7 @@ def test_probe_unit_detects_vfr_by_header_and_pts_and_duplicates(
         lambda args, timeout: header_payload,
     )
     header_meta = probe_video(video_file, config=ProbeConfig(deep_vfr=False))
+    assert header_meta.vfr_status == "vfr"
     assert header_meta.suspected_vfr is True
     assert any("流头帧率不一致" in r for r in header_meta.vfr_reasons)
 
@@ -333,9 +358,233 @@ def test_probe_unit_detects_vfr_by_header_and_pts_and_duplicates(
 
     monkeypatch.setattr("davinci_ai_cut.video_probe.probe._run_ffprobe_json", fake_ffprobe)
     pts_meta = probe_video(video_file)
+    assert pts_meta.vfr_status == "vfr"
     assert pts_meta.suspected_vfr is True
+    assert pts_meta.pts_interval_stats is not None
+    assert pts_meta.pts_interval_stats.time_base is None
+    assert pts_meta.pts_interval_stats.duplicate_pts_count == 1
     assert any("重复时间戳" in r for r in pts_meta.vfr_reasons)
-    assert any("PTS 间隔抖动" in r for r in pts_meta.vfr_reasons)
+    assert any("明显可变帧率" in r for r in pts_meta.vfr_reasons)
+
+
+def test_probe_unit_mild_jitter_19_20_21_ticks_and_severe_contrast(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    验证 1/600 时间基下 19/20/21 格轻微抖动与 20/40 格明显 VFR 的区分。
+
+    功能:
+        - 确认 19/20/21 格归为 mild_jitter（suspected_vfr=False）、输出准确分布并归类为 30/1。
+        - 确认 20/40 格混杂归为 vfr（suspected_vfr=True）。
+    """
+    video_file = tmp_path / "jitter.mp4"
+    video_file.write_bytes(b"placeholder")
+
+    meta_payload = _build_base_probe_payload(
+        avg_frame_rate="30/1",
+        r_frame_rate="30/1",
+        time_base="1/600",
+    )
+    deltas = [20, 20, 20, 19, 20, 21, 20, 20, 19, 20, 21, 20]
+    pts_values = [0]
+    for step in deltas:
+        pts_values.append(pts_values[-1] + step)
+    packets_mild = {"packets": [{"pts": val} for val in pts_values]}
+
+    monkeypatch.setattr(
+        "davinci_ai_cut.video_probe.probe._run_ffprobe_json",
+        lambda args, timeout: meta_payload if "-show_streams" in args else packets_mild,
+    )
+
+    mild_meta = probe_video(video_file)
+    assert mild_meta.vfr_status == "mild_jitter"
+    assert mild_meta.suspected_vfr is False
+    assert mild_meta.timeline_frame_rate == "30/1"
+    assert any("轻微帧间隔抖动" in r for r in mild_meta.vfr_reasons)
+
+    stats = mild_meta.pts_interval_stats
+    assert stats is not None
+    assert stats.time_base == "1/600"
+    assert stats.valid_pts_count == 13
+    assert stats.missing_pts_count == 0
+    assert stats.interval_count == 12
+    assert stats.min_interval == "19/600"
+    assert stats.median_interval == "1/30"
+    assert stats.max_interval == "7/200"
+    assert stats.max_deviation_ratio == "1/20"
+    assert stats.mild_outlier_count == 4
+    assert stats.severe_outlier_count == 0
+    assert stats.unique_interval_count == 3
+    assert stats.distribution_truncated is False
+    assert [(b.ticks, b.interval, b.count, b.ratio) for b in stats.distribution] == [
+        (19, "19/600", 2, "1/6"),
+        (20, "1/30", 8, "2/3"),
+        (21, "7/200", 2, "1/6"),
+    ]
+
+    # 对照：20 与 40 格（偏差 100%）必须归为明显 VFR
+    severe_deltas = [20, 20, 40, 20, 40, 20, 20]
+    severe_pts = [0]
+    for step in severe_deltas:
+        severe_pts.append(severe_pts[-1] + step)
+    packets_severe = {"packets": [{"pts": val} for val in severe_pts]}
+    monkeypatch.setattr(
+        "davinci_ai_cut.video_probe.probe._run_ffprobe_json",
+        lambda args, timeout: meta_payload if "-show_streams" in args else packets_severe,
+    )
+    severe_meta = probe_video(video_file)
+    assert severe_meta.vfr_status == "vfr"
+    assert severe_meta.suspected_vfr is True
+    assert severe_meta.pts_interval_stats is not None
+    assert severe_meta.pts_interval_stats.severe_outlier_count == 2
+
+
+def test_probe_unit_pts_unknown_and_timeline_fps_null_cases(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    验证 PTS 缺失/过少标明 unknown，以及无主导或非标帧率时 timeline_frame_rate 为 None。
+
+    功能:
+        - 覆盖 0 包、PTS 缺失超限、有效 PTS < 3、流头异常优先于 unknown、非标与混帧场景。
+    """
+    video_file = tmp_path / "unknown.mp4"
+    video_file.write_bytes(b"placeholder")
+
+    meta_payload = _build_base_probe_payload(
+        avg_frame_rate="30/1",
+        r_frame_rate="30/1",
+        time_base="1/600",
+    )
+
+    # 1. 仅 2 个有效 PTS
+    monkeypatch.setattr(
+        "davinci_ai_cut.video_probe.probe._run_ffprobe_json",
+        lambda args, timeout: (
+            meta_payload if "-show_streams" in args else {"packets": [{"pts": 0}, {"pts": 20}]}
+        ),
+    )
+    few_meta = probe_video(video_file)
+    assert few_meta.vfr_status == "unknown"
+    assert few_meta.suspected_vfr is False
+    assert few_meta.timeline_frame_rate is None
+    assert any("无法判断" in r for r in few_meta.vfr_reasons)
+
+    # 2. PTS 缺失比例超过默认 10%
+    monkeypatch.setattr(
+        "davinci_ai_cut.video_probe.probe._run_ffprobe_json",
+        lambda args, timeout: (
+            meta_payload
+            if "-show_streams" in args
+            else {"packets": [{"pts": 0}, {"pts": 20}, {"pts": 40}, {}, {}]}
+        ),
+    )
+    miss_meta = probe_video(video_file)
+    assert miss_meta.vfr_status == "unknown"
+    assert miss_meta.timeline_frame_rate is None
+    assert miss_meta.pts_interval_stats is not None
+    assert miss_meta.pts_interval_stats.missing_pts_count == 2
+    assert any("PTS 缺失" in r for r in miss_meta.vfr_reasons)
+
+    # 3. 0 个数据包
+    monkeypatch.setattr(
+        "davinci_ai_cut.video_probe.probe._run_ffprobe_json",
+        lambda args, timeout: meta_payload if "-show_streams" in args else {"packets": []},
+    )
+    empty_meta = probe_video(video_file)
+    assert empty_meta.vfr_status == "unknown"
+    assert empty_meta.timeline_frame_rate is None
+    assert any("未读取到任何视频数据包" in r for r in empty_meta.vfr_reasons)
+
+    # 4. 流头已明显不一致且 PTS 不足时仍保留 vfr
+    bad_header = _build_base_probe_payload(avg_frame_rate="20/1", r_frame_rate="30/1")
+    monkeypatch.setattr(
+        "davinci_ai_cut.video_probe.probe._run_ffprobe_json",
+        lambda args, timeout: bad_header if "-show_streams" in args else {"packets": [{"pts": 0}]},
+    )
+    header_win = probe_video(video_file)
+    assert header_win.vfr_status == "vfr"
+    assert header_win.suspected_vfr is True
+    assert any("流头帧率不一致" in r for r in header_win.vfr_reasons)
+    assert any("无法判断" in r for r in header_win.vfr_reasons)
+
+    # 5. 非标固定帧率 15fps -> cfr 但 timeline_frame_rate 为 None
+    fps15_payload = _build_base_probe_payload(
+        avg_frame_rate="15/1",
+        r_frame_rate="15/1",
+        time_base="1/600",
+    )
+    monkeypatch.setattr(
+        "davinci_ai_cut.video_probe.probe._run_ffprobe_json",
+        lambda args, timeout: (
+            fps15_payload
+            if "-show_streams" in args
+            else {"packets": [{"pts": i * 40} for i in range(6)]}
+        ),
+    )
+    fps15_meta = probe_video(video_file)
+    assert fps15_meta.vfr_status == "cfr"
+    assert fps15_meta.timeline_frame_rate is None
+
+    # 6. 3 种间隔各占 1/3（无主导间隔）且验证分布截断
+    tri_pts = [0, 20, 40, 70, 100, 160, 220]
+    monkeypatch.setattr(
+        "davinci_ai_cut.video_probe.probe._run_ffprobe_json",
+        lambda args, timeout: (
+            meta_payload
+            if "-show_streams" in args
+            else {"packets": [{"pts": val} for val in tri_pts]}
+        ),
+    )
+    tri_meta = probe_video(video_file, config=ProbeConfig(max_distribution_bins=2))
+    assert tri_meta.timeline_frame_rate is None
+    assert tri_meta.pts_interval_stats is not None
+    assert tri_meta.pts_interval_stats.unique_interval_count == 3
+    assert tri_meta.pts_interval_stats.distribution_truncated is True
+    assert len(tri_meta.pts_interval_stats.distribution) == 2
+
+
+def test_probe_unit_audio_fields_and_negative_start_time(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    验证音频采样率、声道数及负起始时间精确解析。
+
+    功能:
+        - 验证有音频与无音频两种情况下字段输出准确。
+    """
+    video_file = tmp_path / "audio_meta.mp4"
+    video_file.write_bytes(b"placeholder")
+
+    neg_payload = _build_base_probe_payload(
+        video_start_pts=-1001,
+        audio_start_pts=None,
+        audio_start_time="0.0125",
+        audio_sample_rate="44100",
+        audio_channels=1,
+    )
+    monkeypatch.setattr(
+        "davinci_ai_cut.video_probe.probe._run_ffprobe_json",
+        lambda args, timeout: neg_payload,
+    )
+    meta = probe_video(video_file, config=ProbeConfig(deep_vfr=False))
+    assert meta.video_start_time == "-1001/30000"
+    assert meta.audio_sample_rate == 44100
+    assert meta.audio_channels == 1
+    assert meta.audio_start_time == "1/80"
+
+    no_audio_payload = _build_base_probe_payload(has_audio=False)
+    monkeypatch.setattr(
+        "davinci_ai_cut.video_probe.probe._run_ffprobe_json",
+        lambda args, timeout: no_audio_payload,
+    )
+    meta_no_audio = probe_video(video_file, config=ProbeConfig(deep_vfr=False))
+    assert meta_no_audio.audio_sample_rate is None
+    assert meta_no_audio.audio_channels is None
+    assert meta_no_audio.audio_start_time is None
 
 
 def test_probe_unit_error_cases_and_overwrite_protection(
@@ -364,6 +613,19 @@ def test_probe_unit_error_cases_and_overwrite_protection(
         probe_video(video_file, config=ProbeConfig(timeout=0))
     with pytest.raises(InputMediaError, match="vfr_ratio_threshold"):
         probe_video(video_file, config=ProbeConfig(vfr_ratio_threshold=-0.1))
+    with pytest.raises(InputMediaError, match="severe_vfr_threshold"):
+        probe_video(
+            video_file,
+            config=ProbeConfig(mild_jitter_threshold=0.1, severe_vfr_threshold=0.05),
+        )
+    with pytest.raises(InputMediaError, match="min_pts_count"):
+        probe_video(video_file, config=ProbeConfig(min_pts_count=2))
+    with pytest.raises(InputMediaError, match="max_missing_pts_ratio"):
+        probe_video(video_file, config=ProbeConfig(max_missing_pts_ratio=1.2))
+    with pytest.raises(InputMediaError, match="max_distribution_bins"):
+        probe_video(video_file, config=ProbeConfig(max_distribution_bins=0))
+    with pytest.raises(InputMediaError, match="dominant_interval_min_ratio"):
+        probe_video(video_file, config=ProbeConfig(dominant_interval_min_ratio=0.0))
 
     # 无视频流
     monkeypatch.setattr(
@@ -484,14 +746,20 @@ def test_probe_integration_bframe_cfr_with_audio(tmp_path: Path) -> None:
     assert meta.display_width == 320
     assert meta.display_height == 180
     assert meta.frame_rate == "30000/1001"
+    assert meta.timeline_frame_rate == "30000/1001"
     assert meta.avg_frame_rate == "30000/1001"
     assert meta.r_frame_rate == "30000/1001"
     assert meta.video_codec == "h264"
     assert meta.has_audio is True
     assert meta.audio_codec == "aac"
+    assert meta.audio_sample_rate == 48000
+    assert meta.audio_channels == 1
+    assert meta.vfr_status == "cfr"
     assert meta.deep_vfr_checked is True
     assert meta.scanned_packets >= 25
     assert meta.suspected_vfr is False
+    assert meta.pts_interval_stats is not None
+    assert meta.pts_interval_stats.distribution[0].interval == "1001/30000"
     assert meta.vfr_reasons == []
 
     # 限制数据包数量（触发 B 帧截断边界）仍不误判
@@ -544,6 +812,11 @@ def test_probe_integration_portrait_rotation_and_no_audio(tmp_path: Path) -> Non
     assert meta.display_height == 320
     assert meta.has_audio is False
     assert meta.audio_codec is None
+    assert meta.audio_sample_rate is None
+    assert meta.audio_channels is None
+    assert meta.audio_start_time is None
+    assert meta.timeline_frame_rate == "25/1"
+    assert meta.vfr_status == "cfr"
     assert meta.suspected_vfr is False
 
 
@@ -577,6 +850,7 @@ def test_probe_integration_detects_real_vfr_video(tmp_path: Path) -> None:
     meta = probe_video(vfr_file)
     assert meta.deep_vfr_checked is True
     assert meta.scanned_packets == 30
+    assert meta.vfr_status == "vfr"
     assert meta.suspected_vfr is True
     assert meta.vfr_reasons
 
@@ -615,6 +889,9 @@ def test_probe_integration_cli_and_module_and_corrupted_file(
     assert payload["deep_vfr_checked"] is False
     assert payload["scanned_packets"] == 0
     assert payload["frame_rate"] == "25/1"
+    assert payload["timeline_frame_rate"] is None
+    assert payload["vfr_status"] == "unknown"
+    assert payload["pts_interval_stats"] is None
 
     # 独立模块运行并写入文件
     report = tmp_path / "out" / "probe.json"
