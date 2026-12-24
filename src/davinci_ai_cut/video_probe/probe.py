@@ -1,10 +1,11 @@
 """
 描述: 基于 ffprobe 的视频元数据探测与疑似可变帧率（VFR）检测模块。
 主要功能:
-    - 读取时长、物理宽高、旋转角度、显示宽高、帧率（优先 avg_frame_rate，保留两个原始值）。
+    - 读取时长、逻辑/编码宽高、像素格式、旋转角度、显示宽高、帧率
+      （优先 avg_frame_rate，保留两个原始值）。
     - 读取音频编码、采样率、声道数及音视频起始时间（供后续 FCPXML 使用）。
     - 默认开启不解码数据包级深度 VFR 检测，输出帧间隔分布并区分 cfr / mild_jitter / vfr / unknown。
-    - 根据主导帧间隔归类 timeline_frame_rate 至标准时间线帧率，无法判断时输出 None。
+    - 根据主导帧间隔归类 timeline_frame_rate 至标准时间线帧率，无法判断时输出 None 并给出说明。
     - PTS 缺失过多或有效数量不足时明确标明无法判断（unknown）。
 """
 
@@ -174,13 +175,17 @@ class VideoMetadata:
     参数:
         - path: 输入视频绝对路径。
         - duration: 视频时长（秒），精确分数字符串。
-        - width: 编码物理宽度（像素）。
-        - height: 编码物理高度（像素）。
+        - width: 编码显示裁切前逻辑宽度（ffprobe width 字段，像素）。
+        - height: 编码显示裁切前逻辑高度（ffprobe height 字段，像素）。
+        - coded_width: 宏块对齐编码宽度（ffprobe coded_width 字段，像素）；缺失为 None。
+        - coded_height: 宏块对齐编码高度（ffprobe coded_height 字段，像素）；缺失为 None。
+        - pixel_format: 视频像素格式（ffprobe pix_fmt 字段，如 yuv420p10le）；缺失为 None。
         - rotation: 旋转角度（度，保留 Display Matrix 或 tags.rotate 整数值；无旋转为 0）。
         - display_width: 应用旋转后的显示宽度（像素）。
         - display_height: 应用旋转后的显示高度（像素）。
         - frame_rate: 规范帧率分数字符串（优先取 avg_frame_rate，无效时回退 r_frame_rate）。
         - timeline_frame_rate: 根据帧间隔归类到标准时间线帧率的分数字符串；无法判断为 None。
+        - timeline_frame_rate_reason: timeline_frame_rate 为 None 时的明确中文原因；有值时为 None。
         - avg_frame_rate: ffprobe 原始 avg_frame_rate 字段值。
         - r_frame_rate: ffprobe 原始 r_frame_rate 字段值。
         - video_codec: 主视频流编码名称。
@@ -205,11 +210,15 @@ class VideoMetadata:
     duration: str
     width: int
     height: int
+    coded_width: int | None
+    coded_height: int | None
+    pixel_format: str | None
     rotation: int
     display_width: int
     display_height: int
     frame_rate: str
     timeline_frame_rate: str | None
+    timeline_frame_rate_reason: str | None
     avg_frame_rate: str | None
     r_frame_rate: str | None
     video_codec: str
@@ -597,9 +606,9 @@ def _build_distribution(
 def _infer_timeline_frame_rate(
     positive_deltas: list[Fraction],
     config: ProbeConfig,
-) -> str | None:
+) -> tuple[str | None, str | None]:
     """
-    根据正帧间隔分布归类标准时间线帧率。
+    根据正帧间隔分布归类标准时间线帧率，并返回无法归类时的原因。
 
     参数:
         - positive_deltas: 正帧间隔列表（单位：秒，精确 Fraction）。
@@ -607,27 +616,38 @@ def _infer_timeline_frame_rate(
 
     功能:
         - 至少需要 2 个正间隔；取出现频次最高的间隔作为主导间隔。
-        - 若主导间隔占比低于 dominant_interval_min_ratio，返回 None。
-        - 将 1 / dominant_interval 按 timeline_fps_tolerance 匹配至标准帧率。
+        - 若主导间隔占比低于 dominant_interval_min_ratio，返回 (None, 原因)。
+        - 将 1 / dominant_interval 按 timeline_fps_tolerance 匹配至标准帧率；
+          失败时返回 (None, 原因)，成功时返回 (标准帧率分数字符串, None)。
     """
     if len(positive_deltas) < 2:
-        return None
+        return None, f"无法归类：有效正帧间隔数量为 {len(positive_deltas)}，少于最小要求 2"
 
     counter = Counter(positive_deltas)
     dominant_interval, dominant_count = counter.most_common(1)[0]
     if dominant_interval <= 0:
-        return None
+        return None, "无法归类：主导帧间隔非正值"
 
     dominant_ratio = Fraction(dominant_count, len(positive_deltas))
     if dominant_ratio < Fraction(str(config.dominant_interval_min_ratio)):
-        return None
+        return (
+            None,
+            f"无法归类：主导帧间隔 {format_fraction(dominant_interval)} 秒占比 "
+            f"{float(dominant_ratio):.2%}，低于最小要求 {config.dominant_interval_min_ratio:.2%}",
+        )
 
     candidate_fps = Fraction(1, 1) / dominant_interval
     matched = match_standard_frame_rate(
         candidate_fps,
         tolerance=Fraction(str(config.timeline_fps_tolerance)),
     )
-    return format_fraction(matched) if matched is not None else None
+    if matched is None:
+        return (
+            None,
+            f"无法归类：主导帧率 {format_fraction(candidate_fps)} 偏离所有标准时间线帧率"
+            f"（容差 {config.timeline_fps_tolerance:.2%}）",
+        )
+    return format_fraction(matched), None
 
 
 def _analyze_pts_intervals(
@@ -639,7 +659,7 @@ def _analyze_pts_intervals(
     has_b_frames: int,
     truncated_by_limit: bool,
     config: ProbeConfig,
-) -> tuple[VfrStatus, list[str], PtsIntervalStats, str | None]:
+) -> tuple[VfrStatus, list[str], PtsIntervalStats, str | None, str | None]:
     """
     按 PTS 排序后分析帧间隔分布，区分 cfr / mild_jitter / vfr / unknown。
 
@@ -655,7 +675,7 @@ def _analyze_pts_intervals(
     功能:
         - PTS 缺失率超阈值或有效点数不足时标明 unknown 并给出中文原因。
         - 先按 PTS 升序排序，避免 B 帧解码顺序误判；截断且含 B 帧时剔除末尾重排点。
-        - 输出完整帧间隔统计、频率分布与归类后的 timeline_frame_rate。
+        - 输出帧间隔统计、频率分布、timeline_frame_rate 及无法归类时的原因说明。
     """
     valid_count = len(pts_entries)
     ordered = sorted(pts_entries, key=lambda entry: entry[0])
@@ -700,7 +720,13 @@ def _analyze_pts_intervals(
             distribution_truncated=False,
             distribution=[],
         )
-        return "unknown", ["无法判断：未读取到任何视频数据包"], stats, None
+        return (
+            "unknown",
+            ["无法判断：未读取到任何视频数据包"],
+            stats,
+            None,
+            "无法判断：未读取到任何视频数据包",
+        )
 
     missing_ratio = Fraction(missing_pts_count, scanned_packets)
     insufficient_reasons: list[str] = []
@@ -738,15 +764,11 @@ def _analyze_pts_intervals(
                 distribution_truncated=dist_truncated,
                 distribution=bins,
             )
-            return (
-                "vfr",
-                [
-                    f"数据包 PTS 排序后检测到 {duplicate_count} 处重复时间戳，"
-                    f"且正帧间隔不足（{len(positive_deltas)} 个）"
-                ],
-                stats,
-                None,
+            dup_reason = (
+                f"数据包 PTS 排序后检测到 {duplicate_count} 处重复时间戳，"
+                f"且正帧间隔不足（{len(positive_deltas)} 个）"
             )
+            return "vfr", [dup_reason], stats, None, f"无法判断：{dup_reason}"
         if not insufficient_reasons:
             insufficient_reasons.append(
                 f"无法判断：有效正帧间隔数量为 {len(positive_deltas)}，少于最小要求 2"
@@ -767,7 +789,7 @@ def _analyze_pts_intervals(
             distribution_truncated=dist_truncated,
             distribution=bins,
         )
-        return "unknown", insufficient_reasons, stats, None
+        return "unknown", insufficient_reasons, stats, None, "；".join(insufficient_reasons)
 
     mild_frac = Fraction(str(config.mild_jitter_threshold))
     severe_frac = Fraction(str(config.severe_vfr_threshold))
@@ -794,7 +816,7 @@ def _analyze_pts_intervals(
         distribution=bins,
     )
 
-    timeline_fps = _infer_timeline_frame_rate(positive_deltas, config)
+    timeline_fps, timeline_fps_reason = _infer_timeline_frame_rate(positive_deltas, config)
     reasons: list[str] = []
     status: VfrStatus = "cfr"
 
@@ -820,7 +842,7 @@ def _analyze_pts_intervals(
             f"（最大相对偏差 {float(max_dev):.2%}，中位间隔 {format_fraction(median_interval)} 秒）"
         )
 
-    return status, reasons, stats, timeline_fps
+    return status, reasons, stats, timeline_fps, timeline_fps_reason
 
 
 def _probe_video_packets(
@@ -944,6 +966,13 @@ def probe_video(input_path: str | Path, config: ProbeConfig | None = None) -> Vi
     if not video_codec or not isinstance(video_codec, str):
         raise InputMediaError("主视频流缺少有效的编码信息。")
 
+    coded_width = _parse_positive_int(video_stream.get("coded_width"))
+    coded_height = _parse_positive_int(video_stream.get("coded_height"))
+    raw_pix_fmt = video_stream.get("pix_fmt")
+    pixel_format = (
+        raw_pix_fmt.strip() if isinstance(raw_pix_fmt, str) and raw_pix_fmt.strip() else None
+    )
+
     rotation = _extract_rotation(video_stream)
     display_width, display_height = _compute_display_size(raw_width, raw_height, rotation)
     duration = _extract_duration(video_stream, fmt)
@@ -968,6 +997,7 @@ def probe_video(input_path: str | Path, config: ProbeConfig | None = None) -> Vi
     vfr_reasons = list(header_reasons)
     vfr_status: VfrStatus = "vfr" if header_reasons else "unknown"
     timeline_frame_rate: str | None = None
+    timeline_frame_rate_reason: str | None = None
     interval_stats: PtsIntervalStats | None = None
 
     deep_vfr_checked = False
@@ -986,9 +1016,17 @@ def probe_video(input_path: str | Path, config: ProbeConfig | None = None) -> Vi
             format_fraction(time_base) if all_int_pts and time_base is not None else None
         )
         has_b_frames = max(0, int(video_stream.get("has_b_frames") or 0))
+        # 已知边界（暂存待产品决策，不改变既有语义）：
+        # 当总包数恰好等于 max_packets 时也会判定为截断并剔除末尾 has_b_frames 个点。
         truncated = cfg.max_packets is not None and scanned_packets >= cfg.max_packets
 
-        deep_status, deep_reasons, interval_stats, timeline_frame_rate = _analyze_pts_intervals(
+        (
+            deep_status,
+            deep_reasons,
+            interval_stats,
+            timeline_frame_rate,
+            timeline_frame_rate_reason,
+        ) = _analyze_pts_intervals(
             pts_entries=pts_entries,
             scanned_packets=scanned_packets,
             missing_pts_count=missing_pts_count,
@@ -1000,19 +1038,25 @@ def probe_video(input_path: str | Path, config: ProbeConfig | None = None) -> Vi
         vfr_reasons.extend(deep_reasons)
         # 流头已明显不一致时保持 vfr，避免因深度 PTS 不足掩盖已知异常
         vfr_status = "vfr" if header_reasons else deep_status
-    elif not header_reasons:
-        vfr_reasons.append("无法判断：已关闭深度 PTS 检测，仅靠流头无法排除可变帧率")
+    else:
+        timeline_frame_rate_reason = "无法判断：已关闭深度 PTS 检测，无法根据帧间隔归类标准帧率"
+        if not header_reasons:
+            vfr_reasons.append("无法判断：已关闭深度 PTS 检测，仅靠流头无法排除可变帧率")
 
     return VideoMetadata(
         path=str(path),
         duration=format_fraction(duration),
         width=raw_width,
         height=raw_height,
+        coded_width=coded_width,
+        coded_height=coded_height,
+        pixel_format=pixel_format,
         rotation=rotation,
         display_width=display_width,
         display_height=display_height,
         frame_rate=format_fraction(frame_rate),
         timeline_frame_rate=timeline_frame_rate,
+        timeline_frame_rate_reason=timeline_frame_rate_reason,
         avg_frame_rate=avg_str,
         r_frame_rate=r_str,
         video_codec=video_codec,

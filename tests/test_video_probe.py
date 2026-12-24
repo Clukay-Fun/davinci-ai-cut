@@ -35,6 +35,9 @@ def _build_base_probe_payload(
     *,
     width: int = 1920,
     height: int = 1080,
+    coded_width: int | None = None,
+    coded_height: int | None = None,
+    pix_fmt: str | None = "yuv420p",
     avg_frame_rate: str = "30000/1001",
     r_frame_rate: str = "30000/1001",
     side_data_list: list[dict[str, Any]] | None = None,
@@ -87,6 +90,12 @@ def _build_base_probe_payload(
         "has_b_frames": has_b_frames,
         "disposition": {"attached_pic": 0},
     }
+    if coded_width is not None:
+        video_stream["coded_width"] = coded_width
+    if coded_height is not None:
+        video_stream["coded_height"] = coded_height
+    if pix_fmt is not None:
+        video_stream["pix_fmt"] = pix_fmt
     if video_start_pts is not None:
         video_stream["start_pts"] = video_start_pts
     if side_data_list is not None:
@@ -173,6 +182,8 @@ def test_probe_unit_avg_frame_rate_priority_and_raw_values(
     assert meta.avg_frame_rate == "2997/100"
     assert meta.r_frame_rate == "30/1"
     assert meta.timeline_frame_rate is None
+    assert meta.timeline_frame_rate_reason is not None
+    assert "无法判断" in meta.timeline_frame_rate_reason
     assert meta.vfr_status == "unknown"
     assert meta.suspected_vfr is False
     assert meta.deep_vfr_checked is False
@@ -316,6 +327,83 @@ def test_probe_unit_bframe_pts_sorted_and_max_packets_trim(
     assert "%+#6" in captured_args[1]
 
 
+def test_probe_unit_max_packets_exact_count_boundary_documented(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    记录当前 --max-packets 边界行为（暂不修改语义，待产品决策）。
+
+    功能:
+        - 当文件总包数恰好等于 max_packets 且 has_b_frames=2 时，
+          当前实现以 scanned_packets >= max_packets 推断截断，
+          仍会剔除排序后末尾 2 个 PTS 点（6 个包得到 3 个正间隔）。
+    """
+    video_file = tmp_path / "exact_limit.mp4"
+    video_file.write_bytes(b"placeholder")
+
+    meta_payload = _build_base_probe_payload(has_b_frames=2)
+    full_six_packets = {"packets": [{"pts": i * 1001} for i in range(6)]}
+    monkeypatch.setattr(
+        "davinci_ai_cut.video_probe.probe._run_ffprobe_json",
+        lambda args, timeout: meta_payload if "-show_streams" in args else full_six_packets,
+    )
+
+    meta = probe_video(video_file, config=ProbeConfig(max_packets=6))
+    assert meta.scanned_packets == 6
+    assert meta.pts_interval_stats is not None
+    assert meta.pts_interval_stats.valid_pts_count == 6
+    # 记录既有边界行为：6 包经末尾剔除 2 点后仅统计 4 个 PTS -> 3 个间隔
+    assert meta.pts_interval_stats.interval_count == 3
+    assert meta.vfr_status == "cfr"
+
+
+def test_probe_unit_coded_size_and_pixel_format(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    验证 coded_width、coded_height 与 pixel_format 提取及缺失回退 None。
+
+    功能:
+        - 确认 width/height 语义保持不变，同时正确输出宏块对齐编码宽高与像素格式。
+    """
+    video_file = tmp_path / "coded_pix.mp4"
+    video_file.write_bytes(b"placeholder")
+
+    payload = _build_base_probe_payload(
+        width=1920,
+        height=1080,
+        coded_width=1920,
+        coded_height=1088,
+        pix_fmt="yuv420p10le",
+    )
+    monkeypatch.setattr(
+        "davinci_ai_cut.video_probe.probe._run_ffprobe_json",
+        lambda args, timeout: payload,
+    )
+    meta = probe_video(video_file, config=ProbeConfig(deep_vfr=False))
+    assert meta.width == 1920
+    assert meta.height == 1080
+    assert meta.coded_width == 1920
+    assert meta.coded_height == 1088
+    assert meta.pixel_format == "yuv420p10le"
+
+    missing_payload = _build_base_probe_payload(
+        coded_width=None,
+        coded_height=None,
+        pix_fmt=None,
+    )
+    monkeypatch.setattr(
+        "davinci_ai_cut.video_probe.probe._run_ffprobe_json",
+        lambda args, timeout: missing_payload,
+    )
+    meta_missing = probe_video(video_file, config=ProbeConfig(deep_vfr=False))
+    assert meta_missing.coded_width is None
+    assert meta_missing.coded_height is None
+    assert meta_missing.pixel_format is None
+
+
 def test_probe_unit_detects_vfr_by_header_and_pts_and_duplicates(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -401,6 +489,7 @@ def test_probe_unit_mild_jitter_19_20_21_ticks_and_severe_contrast(
     assert mild_meta.vfr_status == "mild_jitter"
     assert mild_meta.suspected_vfr is False
     assert mild_meta.timeline_frame_rate == "30/1"
+    assert mild_meta.timeline_frame_rate_reason is None
     assert any("轻微帧间隔抖动" in r for r in mild_meta.vfr_reasons)
 
     stats = mild_meta.pts_interval_stats
@@ -470,6 +559,8 @@ def test_probe_unit_pts_unknown_and_timeline_fps_null_cases(
     assert few_meta.vfr_status == "unknown"
     assert few_meta.suspected_vfr is False
     assert few_meta.timeline_frame_rate is None
+    assert few_meta.timeline_frame_rate_reason is not None
+    assert "无法判断" in few_meta.timeline_frame_rate_reason
     assert any("无法判断" in r for r in few_meta.vfr_reasons)
 
     # 2. PTS 缺失比例超过默认 10%
@@ -484,6 +575,8 @@ def test_probe_unit_pts_unknown_and_timeline_fps_null_cases(
     miss_meta = probe_video(video_file)
     assert miss_meta.vfr_status == "unknown"
     assert miss_meta.timeline_frame_rate is None
+    assert miss_meta.timeline_frame_rate_reason is not None
+    assert "PTS 缺失" in miss_meta.timeline_frame_rate_reason
     assert miss_meta.pts_interval_stats is not None
     assert miss_meta.pts_interval_stats.missing_pts_count == 2
     assert any("PTS 缺失" in r for r in miss_meta.vfr_reasons)
@@ -496,6 +589,8 @@ def test_probe_unit_pts_unknown_and_timeline_fps_null_cases(
     empty_meta = probe_video(video_file)
     assert empty_meta.vfr_status == "unknown"
     assert empty_meta.timeline_frame_rate is None
+    assert empty_meta.timeline_frame_rate_reason is not None
+    assert "未读取到任何视频数据包" in empty_meta.timeline_frame_rate_reason
     assert any("未读取到任何视频数据包" in r for r in empty_meta.vfr_reasons)
 
     # 4. 流头已明显不一致且 PTS 不足时仍保留 vfr
@@ -527,6 +622,8 @@ def test_probe_unit_pts_unknown_and_timeline_fps_null_cases(
     fps15_meta = probe_video(video_file)
     assert fps15_meta.vfr_status == "cfr"
     assert fps15_meta.timeline_frame_rate is None
+    assert fps15_meta.timeline_frame_rate_reason is not None
+    assert "偏离所有标准时间线帧率" in fps15_meta.timeline_frame_rate_reason
 
     # 6. 3 种间隔各占 1/3（无主导间隔）且验证分布截断
     tri_pts = [0, 20, 40, 70, 100, 160, 220]
@@ -540,6 +637,8 @@ def test_probe_unit_pts_unknown_and_timeline_fps_null_cases(
     )
     tri_meta = probe_video(video_file, config=ProbeConfig(max_distribution_bins=2))
     assert tri_meta.timeline_frame_rate is None
+    assert tri_meta.timeline_frame_rate_reason is not None
+    assert "占比" in tri_meta.timeline_frame_rate_reason
     assert tri_meta.pts_interval_stats is not None
     assert tri_meta.pts_interval_stats.unique_interval_count == 3
     assert tri_meta.pts_interval_stats.distribution_truncated is True
@@ -742,11 +841,15 @@ def test_probe_integration_bframe_cfr_with_audio(tmp_path: Path) -> None:
     meta = probe_video(sample)
     assert meta.width == 320
     assert meta.height == 180
+    assert meta.coded_width is not None and meta.coded_width >= 320
+    assert meta.coded_height is not None and meta.coded_height >= 180
+    assert meta.pixel_format == "yuv420p"
     assert meta.rotation == 0
     assert meta.display_width == 320
     assert meta.display_height == 180
     assert meta.frame_rate == "30000/1001"
     assert meta.timeline_frame_rate == "30000/1001"
+    assert meta.timeline_frame_rate_reason is None
     assert meta.avg_frame_rate == "30000/1001"
     assert meta.r_frame_rate == "30000/1001"
     assert meta.video_codec == "h264"
@@ -816,6 +919,7 @@ def test_probe_integration_portrait_rotation_and_no_audio(tmp_path: Path) -> Non
     assert meta.audio_channels is None
     assert meta.audio_start_time is None
     assert meta.timeline_frame_rate == "25/1"
+    assert meta.timeline_frame_rate_reason is None
     assert meta.vfr_status == "cfr"
     assert meta.suspected_vfr is False
 
@@ -890,6 +994,8 @@ def test_probe_integration_cli_and_module_and_corrupted_file(
     assert payload["scanned_packets"] == 0
     assert payload["frame_rate"] == "25/1"
     assert payload["timeline_frame_rate"] is None
+    assert payload["timeline_frame_rate_reason"] is not None
+    assert "无法判断" in payload["timeline_frame_rate_reason"]
     assert payload["vfr_status"] == "unknown"
     assert payload["pts_interval_stats"] is None
 
