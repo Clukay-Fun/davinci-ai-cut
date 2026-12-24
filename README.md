@@ -1,43 +1,61 @@
 # davinci-ai-cut
 
-面向 DaVinci Resolve 的日更口播视频辅助工具。
+面向 DaVinci Resolve 的日更口播视频辅助工具。输入原始口播、文案和可选参考视频，输出字幕、粗剪时间线、封面候选和复核报告。
 
-目标是把原始口播视频、文案和可选参考视频，处理成可导入 DaVinci Resolve 的字幕、粗剪时间线和复核报告。
+## 能做什么
 
-## 第一版模块
+- 解析视频参数
+- 使用音频理解工具转写口播
+- 按用户文案对齐并生成 SRT
+- 检测开头、结尾和明显停顿
+- 抽取封面候选帧
+- 分析参考视频的基础节奏和剪切点
+- 生成可导入 DaVinci Resolve 的 FCPXML
+- 检查字幕截断、重影、黑边和挡脸
 
-- `video_probe` 解析视频时长、分辨率、帧率、编码和音频信息
-- `video_transcribe` 使用音频理解工具转写口播
-- `subtitle_align` 用用户文案校正转写并生成 SRT
-- `silence_report` 检测开头、结尾和明显停顿
-- `fcpxml_builder` 生成可导入 DaVinci Resolve 的 FCPXML
-- `video_review` 检查字幕截断、重影、黑边、挡脸等问题
+## 安装
 
-## 目标输入
-
-```text
-原片.mov
-文案.txt
-参考视频.mp4（可选）
+```bash
+git clone https://github.com/Clukay-Fun/davinci-ai-cut.git
+cd davinci-ai-cut
+python3 -m venv .venv
+source .venv/bin/activate
+python scripts/check_env.py
 ```
 
-## 目标输出
+FFmpeg 和 FFprobe 需要提前安装并在 PATH 中可用。
 
-```text
-字幕.srt
-粗剪时间线.fcpxml
-粗剪预览.mp4
-复核报告.md
-```
+## 排错
 
-## 设计原则
+运行 `python scripts/check_env.py` 检查 FFmpeg。需要检查转写模型时运行 `python scripts/check_env.py --model <模型模块名>`。如果模型未安装，先按对应模型的安装说明配置，再重复检查。
 
-- 原始素材只读保留
-- 每个模块可以单独运行
-- 模块通过文件连接，不依赖 Media Workspace 工程
-- 用户文案优先，识别不确定内容必须进入复核报告
-- DaVinci Resolve 负责最终人工检查和导出
+如果 DaVinci 无法读取 FCPXML，先确认素材路径没有被移动，再单独导入生成的 SRT。
 
-## 当前状态
+## 目录结构
 
-项目刚完成初始化，先建立命令接口和测试结构，再逐步实现六个模块。
+| 路径 | 用途 |
+| --- | --- |
+| `src/video_probe/` | 解析视频元数据 |
+| `src/video_transcribe/` | 音频转写接口 |
+| `src/subtitle_align/` | 文案与转写时间码对齐 |
+| `src/silence_report/` | 停顿检测与报告 |
+| `src/cover_extract/` | 封面候选抽帧 |
+| `src/reference_analyze/` | 参考视频分析 |
+| `src/fcpxml_builder/` | 生成 DaVinci 可导入时间线 |
+| `src/video_review/` | 视觉复核报告 |
+| `scripts/check_env.py` | 检查 FFmpeg 和转写模型环境 |
+| `tests/` | 自动化测试 |
+| `docs/` | 设计和使用文档 |
+| `requirements.lock` | 当前依赖锁定说明 |
+
+## 第一版不做什么
+
+- 不直接操作 DaVinci Resolve 图形界面
+- 不生成或维护 Media Workspace 工程
+- 不擅自改写用户文案和观点
+- 不自动猜测复杂 B-roll、动画和调色
+- 不覆盖原始视频和原始字幕
+
+## License
+
+MIT

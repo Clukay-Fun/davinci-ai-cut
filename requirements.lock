@@ -1,0 +1,2 @@
+# No third-party runtime dependencies are pinned yet.
+# The first implementation uses Python standard library plus local FFmpeg.
