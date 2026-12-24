@@ -349,7 +349,7 @@ def test_probe_unit_bframe_pts_sorted_and_max_packets_trim(
         (6, 2, None, 6, 5),
     ],
 )
-def test_probe_unit_max_packets_exact_count_boundary_documented(
+def test_probe_unit_max_packets_truncation_boundaries(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     total_packets: int,
