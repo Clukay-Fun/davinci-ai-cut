@@ -60,7 +60,8 @@ uv run python -m davinci_ai_cut.video_probe /path/to/video.mp4
 
 输出字段说明：
 
-- `duration`：精确时长分数字符串（单位秒）
+- `duration` / `duration_source` / `container_duration`：视频时长（精确分数秒，保持既有提取优先级：`video_stream_duration_ts` → `video_stream_duration` → `format_duration`）、来源标识与容器总时长（缺失为 `null`）
+- `video_stream_index` / `audio_stream_index`：选中主视频流与主音频流在容器中的全局 `stream index`（无音频为 `null`）。**相对 PR #1 的选流行为变更**：视频流排除 `attached_pic` 后优先选择 `disposition.default == 1`，音频流同样优先 `disposition.default == 1`，多条 `default` 时按流顺序确定性取第一条，无标记时回退第一条有效流；后续模块必须复用这两个全局流索引
 - `width` / `height`：逻辑像素宽高（`ffprobe` 的 `width` / `height`，保持原语义不变）
 - `coded_width` / `coded_height`：宏块对齐编码宽高（`ffprobe` 的 `coded_width` / `coded_height`；缺失时为 `null`）
 - `pixel_format`：视频像素格式（`ffprobe` 的 `pix_fmt`，如 `yuv420p10le`；缺失时为 `null`）
@@ -74,11 +75,21 @@ uv run python -m davinci_ai_cut.video_probe /path/to/video.mp4
 - `has_audio` / `audio_codec` / `audio_sample_rate` / `audio_channels` / `audio_start_time`：主音频流信息（跳过 `attached_pic` 封面流；无音频或缺失为 `null`）
 - `vfr_status`：`cfr` / `mild_jitter`（轻微抖动）/ `vfr`（明显可变帧率）/ `unknown`（PTS 缺失过多、数量不足或关闭深度检测无法判断）
 - `suspected_vfr`：仅在 `vfr_status == "vfr"` 时为 `true`
-- `deep_vfr_checked` / `scanned_packets` / `vfr_reasons` / `pts_interval_stats`：深度扫描状态、判定原因明细与帧间隔分布（含 `time_base`、`min`/`median`/`max` 间隔、偏差、轻微/明显异常计数及 `distribution` 分箱）；计算帧间隔前先按 PTS 排序，避免 B 帧解码顺序误判；使用 `--max-packets N` 时实际多请求 1 个哨兵包（`N + 1`）确认是否真的截断，总包数恰好等于 `N` 时不会误剔除末尾 B 帧重排点
+- `scan_mode` / `scan_truncated`：深度扫描模式（`disabled` / `full` / `sampled`）及是否因 `max_packets` 发生真实截断；`sampled` 局部采样结果仅代表已分析区间，不代表整个视频
+- `deep_vfr_checked` / `scanned_packets` / `vfr_reasons` / `pts_interval_stats`：深度扫描状态、判定原因明细与帧间隔分布（含 `time_base`、`valid_pts_count`、`analyzed_pts_count`、`dropped_tail_pts_count`、`min`/`median`/`max` 间隔、偏差、轻微/明显异常计数及 `distribution` 分箱，恒满足 `analyzed_pts_count + dropped_tail_pts_count == valid_pts_count`）；计算帧间隔前先按 PTS 排序；使用 `--max-packets N` 时多请求 1 个哨兵包（`N + 1`）判断真实截断，仅在确认截断且 `has_b_frames > 0` 时执行基于 `has_b_frames` 的保守启发式尾部剔除（不保证覆盖所有编码器及 GOP 结构）
+
+### 时间基准契约
+
+- `video_start_time` / `audio_start_time`：流起始时间坐标（精确分数秒，允许 `0` 或负值）。
+- `duration` / `container_duration`：持续时间长度（精确分数秒）。
+- `PTS interval`（`pts_interval_stats` 内各间隔）：相邻显示帧的时间差（精确分数秒）。
+- `Whisper timestamp`：后续转写模块输出的相对实际转录输入音频的时间。
+- `Timeline timestamp`：后续时间线模块生成的剪辑后时间线坐标。
+- 当音频提取未引入额外时间偏移时，转录时间映射至视频相对时间的公式为：`video_relative_time = transcription_time + audio_start_time - video_start_time`。起始时间缺失（`null`）时不得擅自假定为零。
 
 已知待办（Issue，暂未创建远端 Issue）：
 
-- 多级/金字塔 B 帧（如 `has_b_frames >= 3`）或截断后剩余点数不足 `3` 时的尾部剔除策略待后续评估。
+- `has_b_frames` 尾部剔除属于保守启发式策略，非标编码器未正确填写 `has_b_frames` 或极深 GOP 重排场景下仍可能存在边界风险。
 
 ## 开发与检查
 

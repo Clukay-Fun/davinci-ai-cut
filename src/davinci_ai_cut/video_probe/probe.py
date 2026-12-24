@@ -2,11 +2,25 @@
 描述: 基于 ffprobe 的视频元数据探测与疑似可变帧率（VFR）检测模块。
 主要功能:
     - 读取时长、逻辑/编码宽高、像素格式、旋转角度、显示宽高、帧率
-      （优先 avg_frame_rate，保留两个原始值）。
-    - 读取音频编码、采样率、声道数及音视频起始时间（供后续 FCPXML 使用）。
-    - 默认开启不解码数据包级深度 VFR 检测，输出帧间隔分布并区分 cfr / mild_jitter / vfr / unknown。
+      （优先 avg_frame_rate，保留两个原始值）及 duration_source / container_duration。
+    - 按确定性策略选取主视频/主音频流并输出全局流索引 video_stream_index / audio_stream_index
+      （排除 attached_pic 后优先 disposition.default == 1，否则回退第一条有效流）。
+    - 读取音频编码、采样率、声道数及音视频起始时间（供后续 FCPXML 与转写映射使用）。
+    - 默认开启不解码数据包级深度 VFR 检测，输出帧间隔分布、scan_mode、scan_truncated
+      及实际参与统计的 PTS 数量（analyzed_pts_count / dropped_tail_pts_count）。
     - 根据主导帧间隔归类 timeline_frame_rate 至标准时间线帧率，无法判断时输出 None 并给出说明。
-    - PTS 缺失过多或有效数量不足时明确标明无法判断（unknown）。
+    - 截断且含 B 帧时采用基于 has_b_frames 的保守启发式尾部剔除策略（不保证覆盖所有编码器/GOP）。
+    - 局部采样结果仅代表已分析区间，不代表整个视频。
+
+时间基准契约:
+    - video_start_time / audio_start_time: 流起始时间坐标（精确分数秒，允许 0 或负值）。
+    - duration / container_duration: 持续时间长度（精确分数秒）。
+    - PTS interval: 相邻显示帧的时间差（精确分数秒）。
+    - Whisper timestamp: 后续转录模块输出的相对实际转录输入音频的时间。
+    - Timeline timestamp: 后续时间线模块生成的剪辑后时间线坐标。
+    - 在音频提取未引入额外时间偏移时，转录时间映射至视频相对时间的公式为：
+      video_relative_time = transcription_time + audio_start_time - video_start_time。
+    - 当任一起始时间缺失（None）时，下游不得擅自假定为零。
 """
 
 from __future__ import annotations
@@ -34,6 +48,8 @@ from davinci_ai_cut.common.time_math import (
 )
 
 VfrStatus = Literal["cfr", "mild_jitter", "vfr", "unknown"]
+DurationSource = Literal["video_stream_duration_ts", "video_stream_duration", "format_duration"]
+ScanMode = Literal["disabled", "full", "sampled"]
 
 # region 数据结构定义
 
@@ -133,7 +149,10 @@ class PtsIntervalStats:
 
     参数:
         - time_base: 主视频流 time_base 分数字符串（基于 pts_time 回退计算时为 None）。
-        - valid_pts_count: 有效 PTS 数据包数量。
+        - valid_pts_count: 扫描到的有效 PTS 数据包总数（剔除重排尾部之前）。
+        - analyzed_pts_count: 剔除截断 B 帧重排尾部后实际参与统计和 min_pts_count 校验的 PTS 数。
+        - dropped_tail_pts_count: 因局部采样截断及 has_b_frames 启发式剔除的尾部 PTS 数；
+          恒满足 analyzed_pts_count + dropped_tail_pts_count == valid_pts_count。
         - missing_pts_count: 缺失/无效 PTS 数据包数量。
         - interval_count: 排序后正间隔总数。
         - duplicate_pts_count: 排序后重复 PTS 数量。
@@ -153,6 +172,8 @@ class PtsIntervalStats:
 
     time_base: str | None
     valid_pts_count: int
+    analyzed_pts_count: int
+    dropped_tail_pts_count: int
     missing_pts_count: int
     interval_count: int
     duplicate_pts_count: int
@@ -174,7 +195,12 @@ class VideoMetadata:
 
     参数:
         - path: 输入视频绝对路径。
-        - duration: 视频时长（秒），精确分数字符串。
+        - video_stream_index: 选中主视频流在容器中的全局 stream index（非负整数）。
+        - audio_stream_index: 选中主音频流在容器中的全局 stream index；无音频为 None。
+        - duration: 视频时长（持续时间长度，秒），精确分数字符串。
+        - duration_source: duration 实际取值来源（video_stream_duration_ts /
+          video_stream_duration / format_duration）。
+        - container_duration: 容器 format.duration（持续时间长度，精确分数秒）；缺失为 None。
         - width: 编码显示裁切前逻辑宽度（ffprobe width 字段，像素）。
         - height: 编码显示裁切前逻辑高度（ffprobe height 字段，像素）。
         - coded_width: 宏块对齐编码宽度（ffprobe coded_width 字段，像素）；缺失为 None。
@@ -197,8 +223,10 @@ class VideoMetadata:
         - audio_start_time: 主音频流起始时间（秒，精确分数字符串）；无音频或缺失为 None。
         - vfr_status: 四态判定结果（cfr / mild_jitter / vfr / unknown）。
         - suspected_vfr: 是否疑似明显可变帧率（仅 vfr_status == "vfr" 时为 True）。
+        - scan_mode: 深度扫描模式（disabled / full / sampled）；sampled 仅代表已分析区间。
+        - scan_truncated: 是否因 max_packets 哨兵包检测确认发生截断。
         - deep_vfr_checked: 是否实际执行了数据包级深度 VFR 扫描。
-        - scanned_packets: 深度检测实际读取的视频数据包数量。
+        - scanned_packets: 深度检测实际纳入统计的视频数据包数量（不含哨兵包）。
         - vfr_reasons: 触发判定（含轻微抖动、明显 VFR 或无法判断）的原因明细列表。
         - pts_interval_stats: 帧间隔分布与统计；未执行深度检测时为 None。
 
@@ -207,7 +235,11 @@ class VideoMetadata:
     """
 
     path: str
+    video_stream_index: int
+    audio_stream_index: int | None
     duration: str
+    duration_source: DurationSource
+    container_duration: str | None
     width: int
     height: int
     coded_width: int | None
@@ -230,6 +262,8 @@ class VideoMetadata:
     audio_start_time: str | None
     vfr_status: VfrStatus
     suspected_vfr: bool
+    scan_mode: ScanMode
+    scan_truncated: bool
     deep_vfr_checked: bool
     scanned_packets: int
     vfr_reasons: list[str] = field(default_factory=list)
@@ -310,41 +344,124 @@ def _run_ffprobe_json(args: list[str], timeout: float) -> dict[str, Any]:
 # region 元数据提取辅助函数
 
 
+def _is_strict_positive_int(raw: Any) -> bool:
+    """
+    判断值是否为严格大于 0 的整数（显式排除 bool）。
+
+    参数:
+        - raw: 待检查值。
+
+    功能:
+        - 避免 Python 中 isinstance(True, int) 为 True 引发误判。
+    """
+    return isinstance(raw, int) and not isinstance(raw, bool) and raw > 0
+
+
+def _parse_non_negative_int(raw: Any) -> int | None:
+    """
+    解析大于等于 0 的整数（显式排除 bool，兼容字符串数字）。
+
+    参数:
+        - raw: 原始字段值。
+
+    功能:
+        - 用于解析 stream.index、has_b_frames、disposition 标志等非负整数字段。
+        - 遇布尔值、负数或 "N/A" 等非数字字符串时返回 None。
+    """
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw >= 0 else None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            value = int(text)
+            return value if value >= 0 else None
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_flag(disposition: Any, key: str) -> int:
+    """
+    安全读取 ffprobe disposition 标志位。
+
+    参数:
+        - disposition: 流的 disposition 字典或空值。
+        - key: 标志名（如 attached_pic、default）。
+
+    功能:
+        - 标志值为合法整数 1 时返回 1，其余情况（含缺失、bool、非法文本）返回 0。
+    """
+    if not isinstance(disposition, dict):
+        return 0
+    parsed = _parse_non_negative_int(disposition.get(key))
+    return parsed if parsed is not None else 0
+
+
+def _require_valid_stream_index(stream: dict[str, Any], label: str) -> int:
+    """
+    校验并返回流在容器中的全局 index（非负整数，排除 bool）。
+
+    参数:
+        - stream: 流字典。
+        - label: 错误提示用流名称。
+
+    功能:
+        - 若 index 缺失、为 bool、负数或非整数，抛出 InputMediaError。
+    """
+    index = _parse_non_negative_int(stream.get("index"))
+    if index is None:
+        raise InputMediaError(f"{label}缺少有效的 index 字段。")
+    return index
+
+
 def _select_main_video_stream(streams: list[dict[str, Any]]) -> dict[str, Any]:
     """
-    从流列表中选择主视频流。
+    从流列表中确定性地选择主视频流。
 
     参数:
         - streams: ffprobe 返回的 streams 列表。
 
     功能:
-        - 过滤 disposition.attached_pic == 1 的内嵌封面流，返回第一条主视频流。
+        - 先排除 codec_type != "video" 或 disposition.attached_pic == 1 的内嵌封面流。
+        - 在候选流中优先选择 disposition.default == 1 的第一条流；无 default 标记时回退第一条。
         - 若不存在有效视频流，抛出 InputMediaError。
     """
-    for stream in streams:
-        if stream.get("codec_type") != "video":
-            continue
-        disposition = stream.get("disposition") or {}
-        if int(disposition.get("attached_pic") or 0) == 1:
-            continue
-        return stream
-    raise InputMediaError("输入文件中未找到有效视频流。")
+    candidates = [
+        stream
+        for stream in streams
+        if stream.get("codec_type") == "video"
+        and _parse_flag(stream.get("disposition"), "attached_pic") != 1
+    ]
+    if not candidates:
+        raise InputMediaError("输入文件中未找到有效视频流。")
+    for stream in candidates:
+        if _parse_flag(stream.get("disposition"), "default") == 1:
+            return stream
+    return candidates[0]
 
 
 def _select_main_audio_stream(streams: list[dict[str, Any]]) -> dict[str, Any] | None:
     """
-    从流列表中选择主音频流。
+    从流列表中确定性地选择主音频流。
 
     参数:
         - streams: ffprobe 返回的 streams 列表。
 
     功能:
-        - 返回第一条 codec_type == "audio" 的流；若无音频返回 None。
+        - 在 codec_type == "audio" 的候选流中优先选择 disposition.default == 1 的第一条流；
+          无 default 标记时回退第一条有效音频流；无音频返回 None。
     """
-    for stream in streams:
-        if stream.get("codec_type") == "audio":
+    candidates = [stream for stream in streams if stream.get("codec_type") == "audio"]
+    if not candidates:
+        return None
+    for stream in candidates:
+        if _parse_flag(stream.get("disposition"), "default") == 1:
             return stream
-    return None
+    return candidates[0]
 
 
 def _parse_positive_int(raw: Any) -> int | None:
@@ -450,28 +567,36 @@ def _compute_display_size(width: int, height: int, rotation: int) -> tuple[int, 
     return width, height
 
 
-def _extract_duration(video_stream: dict[str, Any], fmt: dict[str, Any]) -> Fraction:
+def _extract_duration(
+    video_stream: dict[str, Any],
+    fmt: dict[str, Any],
+) -> tuple[Fraction, DurationSource]:
     """
-    提取精确视频时长（单位：秒）。
+    提取精确视频时长（持续时间长度，单位：秒）及其来源标识。
 
     参数:
         - video_stream: 主视频流字典。
         - fmt: 容器 format 字典。
 
     功能:
-        - 优先使用 duration_ts * time_base 精确计算。
-        - 其次使用流级 duration，最后回退到容器 format.duration。
+        - 优先使用 duration_ts * time_base（排除 bool 与非正值），
+          来源标记为 "video_stream_duration_ts"。
+        - 其次使用流级 duration，来源标记为 "video_stream_duration"。
+        - 最后回退到容器 format.duration，来源标记为 "format_duration"。
         - 若均无法得到正数时长，抛出 InputMediaError。
     """
     time_base = parse_positive_rational(video_stream.get("time_base"))
     duration_ts = video_stream.get("duration_ts")
-    if time_base is not None and isinstance(duration_ts, int) and duration_ts > 0:
-        return Fraction(duration_ts, 1) * time_base
+    if time_base is not None and _is_strict_positive_int(duration_ts):
+        return Fraction(duration_ts, 1) * time_base, "video_stream_duration_ts"
 
-    for candidate in (video_stream.get("duration"), fmt.get("duration")):
-        parsed = parse_positive_rational(candidate)
-        if parsed is not None:
-            return parsed
+    stream_duration = parse_positive_rational(video_stream.get("duration"))
+    if stream_duration is not None:
+        return stream_duration, "video_stream_duration"
+
+    format_duration = parse_positive_rational(fmt.get("duration"))
+    if format_duration is not None:
+        return format_duration, "format_duration"
 
     raise InputMediaError("无法从输入文件中提取有效的视频时长。")
 
@@ -673,14 +798,23 @@ def _analyze_pts_intervals(
         - config: 探测配置。
 
     功能:
-        - PTS 缺失率超阈值或有效点数不足时标明 unknown 并给出中文原因。
-        - 先按 PTS 升序排序，避免 B 帧解码顺序误判；截断且含 B 帧时剔除末尾重排点。
-        - 输出帧间隔统计、频率分布、timeline_frame_rate 及无法归类时的原因说明。
+        - PTS 缺失率超阈值或剔除重排尾部后实际参与统计的 PTS 不足时，标明 unknown
+          且 timeline_frame_rate 为 None。
+        - 先按 PTS 升序排序；仅在确认截断且 has_b_frames > 0 时执行保守启发式尾部剔除
+          （剔除量不超过有效 PTS 总数，不宣称覆盖所有编码器及 GOP 结构）。
+        - 恒满足 analyzed_pts_count + dropped_tail_pts_count == valid_pts_count。
+        - 局部采样结果仅代表已分析区间，不代表整个视频。
     """
     valid_count = len(pts_entries)
     ordered = sorted(pts_entries, key=lambda entry: entry[0])
-    if truncated_by_limit and has_b_frames > 0 and len(ordered) - has_b_frames >= 3:
-        ordered = ordered[:-has_b_frames]
+    dropped_tail_count = 0
+    if truncated_by_limit and has_b_frames > 0:
+        # 保守启发式策略：实际剔除点数不超过有效 PTS 总数；
+        # 不跳过剔除，防止剩余点数 < 3 时把 B 帧重排空洞误判为 VFR。
+        dropped_tail_count = min(has_b_frames, valid_count)
+        if dropped_tail_count > 0:
+            ordered = ordered[:-dropped_tail_count]
+    analyzed_count = len(ordered)
 
     delta_pairs: list[tuple[Fraction, int | None]] = []
     positive_deltas: list[Fraction] = []
@@ -707,6 +841,8 @@ def _analyze_pts_intervals(
         stats = PtsIntervalStats(
             time_base=time_base_str,
             valid_pts_count=valid_count,
+            analyzed_pts_count=0,
+            dropped_tail_pts_count=0,
             missing_pts_count=missing_pts_count,
             interval_count=0,
             duplicate_pts_count=0,
@@ -735,10 +871,18 @@ def _analyze_pts_intervals(
             f"无法判断：数据包 PTS 缺失 {missing_pts_count}/{scanned_packets}"
             f"（占比 {float(missing_ratio):.2%}，超过阈值 {config.max_missing_pts_ratio:.2%}）"
         )
-    if valid_count < config.min_pts_count:
-        insufficient_reasons.append(
-            f"无法判断：有效 PTS 数量为 {valid_count}，少于最小要求 {config.min_pts_count}"
-        )
+    if analyzed_count < config.min_pts_count:
+        if dropped_tail_count > 0:
+            insufficient_reasons.append(
+                f"无法判断：剔除 {dropped_tail_count} 个截断重排尾部点后，"
+                f"实际参与统计的 PTS 数量为 {analyzed_count}（有效 {valid_count}），"
+                f"少于最小要求 {config.min_pts_count}"
+            )
+        else:
+            insufficient_reasons.append(
+                f"无法判断：实际参与统计的 PTS 数量为 {analyzed_count}，"
+                f"少于最小要求 {config.min_pts_count}"
+            )
 
     sorted_deltas = sorted(positive_deltas)
     min_interval_str = format_fraction(sorted_deltas[0]) if sorted_deltas else None
@@ -751,6 +895,8 @@ def _analyze_pts_intervals(
             stats = PtsIntervalStats(
                 time_base=time_base_str,
                 valid_pts_count=valid_count,
+                analyzed_pts_count=analyzed_count,
+                dropped_tail_pts_count=dropped_tail_count,
                 missing_pts_count=missing_pts_count,
                 interval_count=len(positive_deltas),
                 duplicate_pts_count=duplicate_count,
@@ -768,7 +914,11 @@ def _analyze_pts_intervals(
                 f"数据包 PTS 排序后检测到 {duplicate_count} 处重复时间戳，"
                 f"且正帧间隔不足（{len(positive_deltas)} 个）"
             )
+            if truncated_by_limit:
+                dup_reason += f"（局部采样前 {scanned_packets} 个包，仅代表已分析区间）"
             return "vfr", [dup_reason], stats, None, f"无法判断：{dup_reason}"
+        if insufficient_reasons and duplicate_count > 0:
+            insufficient_reasons.append(f"附注：已分析样本中检测到 {duplicate_count} 处重复时间戳")
         if not insufficient_reasons:
             insufficient_reasons.append(
                 f"无法判断：有效正帧间隔数量为 {len(positive_deltas)}，少于最小要求 2"
@@ -776,6 +926,8 @@ def _analyze_pts_intervals(
         stats = PtsIntervalStats(
             time_base=time_base_str,
             valid_pts_count=valid_count,
+            analyzed_pts_count=analyzed_count,
+            dropped_tail_pts_count=dropped_tail_count,
             missing_pts_count=missing_pts_count,
             interval_count=len(positive_deltas),
             duplicate_pts_count=duplicate_count,
@@ -802,6 +954,8 @@ def _analyze_pts_intervals(
     stats = PtsIntervalStats(
         time_base=time_base_str,
         valid_pts_count=valid_count,
+        analyzed_pts_count=analyzed_count,
+        dropped_tail_pts_count=dropped_tail_count,
         missing_pts_count=missing_pts_count,
         interval_count=len(positive_deltas),
         duplicate_pts_count=duplicate_count,
@@ -819,10 +973,15 @@ def _analyze_pts_intervals(
     timeline_fps, timeline_fps_reason = _infer_timeline_frame_rate(positive_deltas, config)
     reasons: list[str] = []
     status: VfrStatus = "cfr"
+    scope_note = (
+        f"（局部采样前 {scanned_packets} 个包，结果仅代表已分析区间，不代表整个视频）"
+        if truncated_by_limit
+        else ""
+    )
 
     if duplicate_count > 0:
         status = "vfr"
-        reasons.append(f"数据包 PTS 排序后检测到 {duplicate_count} 处重复时间戳")
+        reasons.append(f"数据包 PTS 排序后检测到 {duplicate_count} 处重复时间戳{scope_note}")
 
     if severe_count > 0 and severe_ratio >= config.severe_outlier_ratio_threshold:
         status = "vfr"
@@ -830,7 +989,7 @@ def _analyze_pts_intervals(
             "检测到明显可变帧率间隔："
             f"偏差>{config.severe_vfr_threshold:.2%} 共 {severe_count}/{len(positive_deltas)}"
             f"（占比 {severe_ratio:.2%}，最大相对偏差 {float(max_dev):.2%}，"
-            f"中位间隔 {format_fraction(median_interval)} 秒）"
+            f"中位间隔 {format_fraction(median_interval)} 秒）{scope_note}"
         )
     elif mild_count > 0 or severe_count > 0:
         if status == "cfr":
@@ -839,8 +998,16 @@ def _analyze_pts_intervals(
         reasons.append(
             "检测到轻微帧间隔抖动："
             f"偏差>{config.mild_jitter_threshold:.2%} 共 {affected}/{len(positive_deltas)}"
-            f"（最大相对偏差 {float(max_dev):.2%}，中位间隔 {format_fraction(median_interval)} 秒）"
+            f"（最大相对偏差 {float(max_dev):.2%}，"
+            f"中位间隔 {format_fraction(median_interval)} 秒）{scope_note}"
         )
+    elif truncated_by_limit:
+        reasons.append(
+            f"局部采样前 {scanned_packets} 个包：当前结果仅代表已分析区间，不代表整个视频"
+        )
+
+    if timeline_fps_reason is not None and truncated_by_limit:
+        timeline_fps_reason = f"{timeline_fps_reason}{scope_note}"
 
     return status, reasons, stats, timeline_fps, timeline_fps_reason
 
@@ -958,15 +1125,14 @@ def probe_video(input_path: str | Path, config: ProbeConfig | None = None) -> Vi
 
     video_stream = _select_main_video_stream(streams)
     audio_stream = _select_main_audio_stream(streams)
+    video_stream_index = _require_valid_stream_index(video_stream, "主视频流")
+    audio_stream_index = (
+        _require_valid_stream_index(audio_stream, "主音频流") if audio_stream is not None else None
+    )
 
     raw_width = video_stream.get("width")
     raw_height = video_stream.get("height")
-    if (
-        not isinstance(raw_width, int)
-        or not isinstance(raw_height, int)
-        or raw_width <= 0
-        or raw_height <= 0
-    ):
+    if not _is_strict_positive_int(raw_width) or not _is_strict_positive_int(raw_height):
         raise InputMediaError("主视频流缺少有效的分辨率信息。")
 
     video_codec = video_stream.get("codec_name")
@@ -982,7 +1148,11 @@ def probe_video(input_path: str | Path, config: ProbeConfig | None = None) -> Vi
 
     rotation = _extract_rotation(video_stream)
     display_width, display_height = _compute_display_size(raw_width, raw_height, rotation)
-    duration = _extract_duration(video_stream, fmt)
+    duration, duration_source = _extract_duration(video_stream, fmt)
+    container_duration_frac = parse_positive_rational(fmt.get("duration"))
+    container_duration = (
+        format_fraction(container_duration_frac) if container_duration_frac is not None else None
+    )
     frame_rate, avg_str, r_str = _extract_frame_rates(video_stream)
     video_start_time = _extract_start_time(video_stream)
 
@@ -1009,22 +1179,23 @@ def probe_video(input_path: str | Path, config: ProbeConfig | None = None) -> Vi
 
     deep_vfr_checked = False
     scanned_packets = 0
+    scan_mode: ScanMode = "disabled"
+    scan_truncated = False
     if cfg.deep_vfr:
-        stream_index = video_stream.get("index")
-        if not isinstance(stream_index, int):
-            raise InputMediaError("主视频流缺少有效的 index 字段，无法执行深度 VFR 检测。")
-        packets, truncated = _probe_video_packets(path, stream_index, cfg)
+        packets, truncated = _probe_video_packets(path, video_stream_index, cfg)
         scanned_packets = len(packets)
         deep_vfr_checked = True
+        scan_truncated = truncated
+        scan_mode = "sampled" if truncated else "full"
 
         time_base = parse_positive_rational(video_stream.get("time_base"))
         pts_entries, missing_pts_count, all_int_pts = _extract_packet_pts(packets, time_base)
         time_base_str = (
             format_fraction(time_base) if all_int_pts and time_base is not None else None
         )
-        has_b_frames = max(0, int(video_stream.get("has_b_frames") or 0))
+        has_b_frames = _parse_non_negative_int(video_stream.get("has_b_frames")) or 0
         # 仅在确实读到第 max_packets + 1 个哨兵包（truncated=True）时，
-        # 才在 _analyze_pts_intervals 中剔除存在 B 帧时的末尾重排点。
+        # 才在 _analyze_pts_intervals 中执行基于 has_b_frames 的保守启发式尾部剔除。
 
         (
             deep_status,
@@ -1042,7 +1213,8 @@ def probe_video(input_path: str | Path, config: ProbeConfig | None = None) -> Vi
             config=cfg,
         )
         vfr_reasons.extend(deep_reasons)
-        # 流头已明显不一致时保持 vfr，避免因深度 PTS 不足掩盖已知异常
+        # 区分流头 VFR 异常证据与深度检测结论：流头已明显不一致时保留 vfr，
+        # 同时在 vfr_reasons 中保留深度检测的 unknown 或采样说明，避免静默丢弃证据。
         vfr_status = "vfr" if header_reasons else deep_status
     else:
         timeline_frame_rate_reason = "无法判断：已关闭深度 PTS 检测，无法根据帧间隔归类标准帧率"
@@ -1051,7 +1223,11 @@ def probe_video(input_path: str | Path, config: ProbeConfig | None = None) -> Vi
 
     return VideoMetadata(
         path=str(path),
+        video_stream_index=video_stream_index,
+        audio_stream_index=audio_stream_index,
         duration=format_fraction(duration),
+        duration_source=duration_source,
+        container_duration=container_duration,
         width=raw_width,
         height=raw_height,
         coded_width=coded_width,
@@ -1074,6 +1250,8 @@ def probe_video(input_path: str | Path, config: ProbeConfig | None = None) -> Vi
         audio_start_time=audio_start_time,
         vfr_status=vfr_status,
         suspected_vfr=vfr_status == "vfr",
+        scan_mode=scan_mode,
+        scan_truncated=scan_truncated,
         deep_vfr_checked=deep_vfr_checked,
         scanned_packets=scanned_packets,
         vfr_reasons=vfr_reasons,

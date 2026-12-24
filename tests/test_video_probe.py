@@ -184,6 +184,12 @@ def test_probe_unit_avg_frame_rate_priority_and_raw_values(
     assert meta.timeline_frame_rate is None
     assert meta.timeline_frame_rate_reason is not None
     assert "无法判断" in meta.timeline_frame_rate_reason
+    assert meta.video_stream_index == 0
+    assert meta.audio_stream_index == 1
+    assert meta.duration_source == "video_stream_duration_ts"
+    assert meta.container_duration == "1001/1000"
+    assert meta.scan_mode == "disabled"
+    assert meta.scan_truncated is False
     assert meta.vfr_status == "unknown"
     assert meta.suspected_vfr is False
     assert meta.deep_vfr_checked is False
@@ -382,13 +388,301 @@ def test_probe_unit_max_packets_truncation_boundaries(
     assert meta.scanned_packets == expected_scanned
     assert meta.pts_interval_stats is not None
     assert meta.pts_interval_stats.valid_pts_count == expected_scanned
+    assert (
+        meta.pts_interval_stats.analyzed_pts_count + meta.pts_interval_stats.dropped_tail_pts_count
+        == meta.pts_interval_stats.valid_pts_count
+    )
     assert meta.pts_interval_stats.interval_count == expected_intervals
     assert meta.vfr_status == "cfr"
     if max_packets is None:
+        assert meta.scan_mode == "full"
+        assert meta.scan_truncated is False
         assert "-read_intervals" not in captured_args[1]
     else:
         assert "-read_intervals" in captured_args[1]
         assert f"%+#{max_packets + 1}" in captured_args[1]
+        is_trunc = total_packets > max_packets
+        assert meta.scan_truncated is is_trunc
+        assert meta.scan_mode == ("sampled" if is_trunc else "full")
+        if is_trunc:
+            assert any("仅代表已分析区间" in r for r in meta.vfr_reasons)
+
+
+def test_probe_unit_d1_d2_bframe_trim_and_min_pts_on_analyzed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    回归测试（D1/D2）：截断含 B 帧时必须剔除尾部，并按实际参与统计的 PTS 数校验 min_pts_count。
+
+    功能:
+        - D1: max_packets=3/4 且 has_b_frames=2 时不得跳过剔除或误判 vfr / 输出缺乏依据帧率。
+        - 剔除量上限不超过有效 PTS 总数（valid=3, has_b_frames=5 -> dropped=3, analyzed=0）。
+        - D2: min_pts_count=6, valid=6, analyzed=4 时返回 unknown 且 timeline_frame_rate=None。
+        - 流头 VFR 异常证据不因深度样本不足而静默丢失。
+        - 重复 PTS 但 analyzed < min_pts_count 时优先返回 unknown 并附注重复时间戳。
+    """
+    video_file = tmp_path / "d1d2.mp4"
+    video_file.write_bytes(b"placeholder")
+
+    # 1. D1: 4 包且 has_b_frames=2，含截断空洞 6006，必须剔除 2 点 -> analyzed=2 -> unknown
+    meta_bf2 = _build_base_probe_payload(has_b_frames=2)
+    pkts_gap = {"packets": [{"pts": x} for x in (0, 3003, 1001, 6006, 2002)]}
+    monkeypatch.setattr(
+        "davinci_ai_cut.video_probe.probe._run_ffprobe_json",
+        lambda args, timeout: meta_bf2 if "-show_streams" in args else pkts_gap,
+    )
+    m_d1 = probe_video(video_file, config=ProbeConfig(max_packets=4))
+    assert m_d1.scan_mode == "sampled"
+    assert m_d1.scan_truncated is True
+    assert m_d1.vfr_status == "unknown"
+    assert m_d1.timeline_frame_rate is None
+    assert m_d1.pts_interval_stats is not None
+    assert m_d1.pts_interval_stats.valid_pts_count == 4
+    assert m_d1.pts_interval_stats.dropped_tail_pts_count == 2
+    assert m_d1.pts_interval_stats.analyzed_pts_count == 2
+    assert any("实际参与统计的 PTS 数量为 2" in r for r in m_d1.vfr_reasons)
+
+    # 2. 剔除量不得超过有效 PTS 总数（valid=3, has_b_frames=5）
+    meta_bf5 = _build_base_probe_payload(has_b_frames=5)
+    pkts_4 = {"packets": [{"pts": i * 1001} for i in range(4)]}
+    monkeypatch.setattr(
+        "davinci_ai_cut.video_probe.probe._run_ffprobe_json",
+        lambda args, timeout: meta_bf5 if "-show_streams" in args else pkts_4,
+    )
+    m_cap = probe_video(video_file, config=ProbeConfig(max_packets=3))
+    assert m_cap.pts_interval_stats is not None
+    assert m_cap.pts_interval_stats.valid_pts_count == 3
+    assert m_cap.pts_interval_stats.dropped_tail_pts_count == 3
+    assert m_cap.pts_interval_stats.analyzed_pts_count == 0
+    assert m_cap.vfr_status == "unknown"
+    assert m_cap.timeline_frame_rate is None
+
+    # 3. D2: min_pts_count=6, valid=6, 剔除后 analyzed=4 < 6 -> unknown & timeline_frame_rate=None
+    pkts_7 = {"packets": [{"pts": i * 1001} for i in range(7)]}
+    monkeypatch.setattr(
+        "davinci_ai_cut.video_probe.probe._run_ffprobe_json",
+        lambda args, timeout: meta_bf2 if "-show_streams" in args else pkts_7,
+    )
+    m_d2 = probe_video(video_file, config=ProbeConfig(max_packets=6, min_pts_count=6))
+    assert m_d2.vfr_status == "unknown"
+    assert m_d2.timeline_frame_rate is None
+    assert m_d2.pts_interval_stats is not None
+    assert m_d2.pts_interval_stats.valid_pts_count == 6
+    assert m_d2.pts_interval_stats.dropped_tail_pts_count == 2
+    assert m_d2.pts_interval_stats.analyzed_pts_count == 4
+    assert any("少于最小要求 6" in r for r in m_d2.vfr_reasons)
+
+    # 4. 流头异常证据不得因深度检测样本不足而静默丢失
+    meta_bad_hdr = _build_base_probe_payload(
+        has_b_frames=2,
+        avg_frame_rate="20/1",
+        r_frame_rate="30/1",
+    )
+    monkeypatch.setattr(
+        "davinci_ai_cut.video_probe.probe._run_ffprobe_json",
+        lambda args, timeout: meta_bad_hdr if "-show_streams" in args else pkts_gap,
+    )
+    m_hdr = probe_video(video_file, config=ProbeConfig(max_packets=4))
+    assert m_hdr.vfr_status == "vfr"
+    assert m_hdr.suspected_vfr is True
+    assert m_hdr.timeline_frame_rate is None
+    assert any("流头帧率不一致" in r for r in m_hdr.vfr_reasons)
+    assert any("无法判断" in r for r in m_hdr.vfr_reasons)
+
+    # 5. 重复 PTS 且 analyzed < min_pts_count 时优先返回 unknown 并附注重复时间戳
+    meta_bf0 = _build_base_probe_payload(has_b_frames=0)
+    pkts_dup = {"packets": [{"pts": 0}, {"pts": 0}, {"pts": 1001}]}
+    monkeypatch.setattr(
+        "davinci_ai_cut.video_probe.probe._run_ffprobe_json",
+        lambda args, timeout: meta_bf0 if "-show_streams" in args else pkts_dup,
+    )
+    m_dup = probe_video(video_file, config=ProbeConfig(min_pts_count=4))
+    assert m_dup.vfr_status == "unknown"
+    assert m_dup.timeline_frame_rate is None
+    assert any("重复时间戳" in r for r in m_dup.vfr_reasons)
+
+
+def test_probe_unit_d4_stream_selection_and_indices(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    回归测试（D4）：确定性优先选择 default 流并严格输出全局 stream index。
+
+    功能:
+        - 视频排除 attached_pic 后优先第一个 default=1；多条 default 按顺序选第一条。
+        - 音频优先第一个 default=1；无 default 时回退第一条有效音频流。
+    """
+    video_file = tmp_path / "streams.mkv"
+    video_file.write_bytes(b"placeholder")
+
+    multi_payload = {
+        "streams": [
+            {
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "mjpeg",
+                "width": 640,
+                "height": 360,
+                "disposition": {"attached_pic": 1, "default": 1},
+            },
+            {
+                "index": 1,
+                "codec_type": "video",
+                "codec_name": "h264",
+                "width": 1280,
+                "height": 720,
+                "avg_frame_rate": "30/1",
+                "r_frame_rate": "30/1",
+                "time_base": "1/600",
+                "duration_ts": 600,
+                "disposition": {"attached_pic": 0, "default": 0},
+            },
+            {
+                "index": 2,
+                "codec_type": "video",
+                "codec_name": "hevc",
+                "width": 1920,
+                "height": 1080,
+                "avg_frame_rate": "30/1",
+                "r_frame_rate": "30/1",
+                "time_base": "1/600",
+                "duration_ts": 600,
+                "disposition": {"attached_pic": 0, "default": 1},
+            },
+            {
+                "index": 3,
+                "codec_type": "video",
+                "codec_name": "prores",
+                "width": 1920,
+                "height": 1080,
+                "avg_frame_rate": "30/1",
+                "r_frame_rate": "30/1",
+                "time_base": "1/600",
+                "duration_ts": 600,
+                "disposition": {"attached_pic": 0, "default": 1},
+            },
+            {
+                "index": 4,
+                "codec_type": "audio",
+                "codec_name": "mp3",
+                "sample_rate": "44100",
+                "channels": 1,
+                "disposition": {"default": 0},
+            },
+            {
+                "index": 5,
+                "codec_type": "audio",
+                "codec_name": "aac",
+                "sample_rate": "48000",
+                "channels": 2,
+                "disposition": {"default": 1},
+            },
+            {
+                "index": 6,
+                "codec_type": "audio",
+                "codec_name": "flac",
+                "sample_rate": "96000",
+                "channels": 2,
+                "disposition": {"default": 1},
+            },
+        ],
+        "format": {"duration": "1.000000"},
+    }
+    monkeypatch.setattr(
+        "davinci_ai_cut.video_probe.probe._run_ffprobe_json",
+        lambda args, timeout: multi_payload,
+    )
+    meta = probe_video(video_file, config=ProbeConfig(deep_vfr=False))
+    assert meta.video_stream_index == 2
+    assert meta.video_codec == "hevc"
+    assert meta.audio_stream_index == 5
+    assert meta.audio_codec == "aac"
+    assert meta.audio_sample_rate == 48000
+    assert meta.audio_channels == 2
+
+    # 无 default 标记时回退第一条有效视频/音频流
+    for stream in multi_payload["streams"]:
+        stream["disposition"]["default"] = 0
+    meta_fb = probe_video(video_file, config=ProbeConfig(deep_vfr=False))
+    assert meta_fb.video_stream_index == 1
+    assert meta_fb.video_codec == "h264"
+    assert meta_fb.audio_stream_index == 4
+    assert meta_fb.audio_codec == "mp3"
+
+
+def test_probe_unit_d5_d6_duration_sources_and_bool_guards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    回归测试（D5/D6）：校验 duration_source 三种来源、container_duration 与 bool/非法字符串防护。
+
+    功能:
+        - duration_ts=True 不得被误认为 1，应回退到 video_stream.duration。
+        - video_stream.duration 缺失时回退 format.duration。
+        - width/index 为 bool 时抛出 InputMediaError；has_b_frames/attached_pic="N/A" 安全处理。
+    """
+    video_file = tmp_path / "dur.mp4"
+    video_file.write_bytes(b"placeholder")
+
+    # 1. duration_ts=True 必须跳过 -> 回退 video_stream_duration
+    p_stream = _build_base_probe_payload()
+    p_stream["streams"][0]["duration_ts"] = True
+    p_stream["streams"][0]["duration"] = "2.500000"
+    p_stream["streams"][0]["has_b_frames"] = "N/A"
+    p_stream["streams"][0]["disposition"]["attached_pic"] = "N/A"
+    p_stream["streams"][0]["disposition"]["default"] = "N/A"
+    p_stream["format"]["duration"] = "2.600000"
+    monkeypatch.setattr(
+        "davinci_ai_cut.video_probe.probe._run_ffprobe_json",
+        lambda args, timeout: p_stream,
+    )
+    m_stream = probe_video(video_file, config=ProbeConfig(deep_vfr=False))
+    assert m_stream.duration == "5/2"
+    assert m_stream.duration_source == "video_stream_duration"
+    assert m_stream.container_duration == "13/5"
+
+    # 2. 流级 duration 均无效 -> 回退 format_duration
+    p_fmt = _build_base_probe_payload()
+    p_fmt["streams"][0].pop("duration_ts")
+    p_fmt["streams"][0]["duration"] = "N/A"
+    p_fmt["format"]["duration"] = "3.25"
+    monkeypatch.setattr(
+        "davinci_ai_cut.video_probe.probe._run_ffprobe_json",
+        lambda args, timeout: p_fmt,
+    )
+    m_fmt = probe_video(video_file, config=ProbeConfig(deep_vfr=False))
+    assert m_fmt.duration == "13/4"
+    assert m_fmt.duration_source == "format_duration"
+    assert m_fmt.container_duration == "13/4"
+
+    # 3. width=True、video.index=True、audio.index=True 必须报错
+    p_bad_w = _build_base_probe_payload(width=True)  # type: ignore[arg-type]
+    monkeypatch.setattr(
+        "davinci_ai_cut.video_probe.probe._run_ffprobe_json",
+        lambda args, timeout: p_bad_w,
+    )
+    with pytest.raises(InputMediaError, match="分辨率"):
+        probe_video(video_file, config=ProbeConfig(deep_vfr=False))
+
+    p_bad_vi = _build_base_probe_payload(video_index=True)  # type: ignore[arg-type]
+    monkeypatch.setattr(
+        "davinci_ai_cut.video_probe.probe._run_ffprobe_json",
+        lambda args, timeout: p_bad_vi,
+    )
+    with pytest.raises(InputMediaError, match="主视频流缺少有效的 index"):
+        probe_video(video_file, config=ProbeConfig(deep_vfr=False))
+
+    p_bad_ai = _build_base_probe_payload()
+    p_bad_ai["streams"][1]["index"] = True
+    monkeypatch.setattr(
+        "davinci_ai_cut.video_probe.probe._run_ffprobe_json",
+        lambda args, timeout: p_bad_ai,
+    )
+    with pytest.raises(InputMediaError, match="主音频流缺少有效的 index"):
+        probe_video(video_file, config=ProbeConfig(deep_vfr=False))
 
 
 def test_probe_unit_coded_size_and_pixel_format(
@@ -964,6 +1258,146 @@ def test_probe_integration_max_packets_truncation_boundaries(
     expected_lt_intervals = (total - 1) - bf_value - 1 if bf_value > 0 else (total - 1) - 1
     assert lt_meta.pts_interval_stats.interval_count == expected_lt_intervals
     assert lt_meta.vfr_status == "cfr"
+
+
+@pytest.mark.parametrize(
+    ("encoder", "extra_args", "name"),
+    [
+        ("libx264", ["-x264-params", "bframes=4:b-adapt=0:b-pyramid=normal"], "h264_bf4"),
+        (
+            "libx265",
+            ["-x265-params", "log-level=none:bframes=4:b-adapt=0:b-pyramid=1"],
+            "hevc_bf4",
+        ),
+    ],
+)
+def test_probe_integration_multilevel_bframe_cut_boundaries(
+    tmp_path: Path,
+    encoder: str,
+    extra_args: list[str],
+    name: str,
+) -> None:
+    """
+    集成测试：多级/金字塔 B 帧（libx264 / libx265）在不同 max_packets 截断边界下的行为。
+
+    功能:
+        - 编码器不可用时直接失败（pytest.fail），不得静默跳过。
+        - 验证 cut=3/4（剔除后剩余不足 3 点）返回 unknown 且 timeline_frame_rate=None。
+        - 验证 cut>=5 与全量扫描准确返回 cfr 和 30000/1001，且恒满足 analyzed + dropped == valid。
+    """
+    _require_ffmpeg_tools()
+    enc_proc = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-encoders"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if encoder not in enc_proc.stdout:
+        pytest.fail(f"本机 ffmpeg 缺少编码器 {encoder}，无法完成多级 B 帧回归测试。")
+
+    sample = tmp_path / f"{name}.mp4"
+    _run_ffmpeg(
+        [
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=160x90:rate=30000/1001:duration=1.0",
+            "-c:v",
+            encoder,
+            "-pix_fmt",
+            "yuv420p",
+            *extra_args,
+            str(sample),
+        ]
+    )
+
+    for cut in (3, 4):
+        meta = probe_video(sample, config=ProbeConfig(max_packets=cut))
+        assert meta.scan_mode == "sampled"
+        assert meta.scan_truncated is True
+        assert meta.vfr_status == "unknown"
+        assert meta.timeline_frame_rate is None
+        assert meta.pts_interval_stats is not None
+        stats = meta.pts_interval_stats
+        assert stats.dropped_tail_pts_count == 2
+        assert stats.analyzed_pts_count + stats.dropped_tail_pts_count == stats.valid_pts_count
+
+    for cut in (5, 6, 10):
+        meta = probe_video(sample, config=ProbeConfig(max_packets=cut))
+        assert meta.scan_mode == "sampled"
+        assert meta.scan_truncated is True
+        assert meta.vfr_status == "cfr"
+        assert meta.timeline_frame_rate == "30000/1001"
+        assert meta.pts_interval_stats is not None
+        stats = meta.pts_interval_stats
+        assert stats.analyzed_pts_count + stats.dropped_tail_pts_count == stats.valid_pts_count
+
+    full = probe_video(sample)
+    assert full.scan_mode == "full"
+    assert full.scan_truncated is False
+    assert full.vfr_status == "cfr"
+    assert full.timeline_frame_rate == "30000/1001"
+    assert full.pts_interval_stats is not None
+    assert full.pts_interval_stats.dropped_tail_pts_count == 0
+
+
+def test_probe_integration_multitrack_default_audio_selection(tmp_path: Path) -> None:
+    """
+    集成测试：多音轨 MKV 视频确定性优先选中 default 音轨并输出全局 stream index。
+
+    功能:
+        - 轨 1（a:0）为非 default 44100Hz 单声道，轨 2（a:1）为 default 48000Hz 立体声。
+        - 确认 audio_stream_index == 2、audio_sample_rate == 48000、audio_channels == 2。
+    """
+    _require_ffmpeg_tools()
+    sample = tmp_path / "multitrack.mkv"
+    _run_ffmpeg(
+        [
+            "-f",
+            "lavfi",
+            "-i",
+            "color=size=160x90:rate=25:duration=0.5",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=0.5",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=880:sample_rate=48000:duration=0.5",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-map",
+            "2:a:0",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a:0",
+            "aac",
+            "-ac:a:0",
+            "1",
+            "-c:a:1",
+            "aac",
+            "-ac:a:1",
+            "2",
+            "-disposition:a:0",
+            "0",
+            "-disposition:a:1",
+            "default",
+            str(sample),
+        ]
+    )
+
+    meta = probe_video(sample)
+    assert meta.video_stream_index == 0
+    assert meta.audio_stream_index == 2
+    assert meta.audio_sample_rate == 48000
+    assert meta.audio_channels == 2
+    assert meta.vfr_status == "cfr"
+    assert meta.timeline_frame_rate == "25/1"
 
 
 def test_probe_integration_portrait_rotation_and_no_audio(tmp_path: Path) -> None:
