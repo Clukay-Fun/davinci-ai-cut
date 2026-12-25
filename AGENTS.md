@@ -10,7 +10,8 @@ davinci-ai-cut：以用户文案为准的口播粗剪命令行工具。
 - 达芬奇 **免费版**：只通过文件导入对接（FCPXML、SRT），不依赖外部脚本接口和 Studio 功能。
 - 开发机：macOS，Apple M2。
 - Python 3.12，用 `uv` 管理依赖；依赖只写在 `pyproject.toml`，`uv.lock` 提交到 Git。
-- 视频处理用系统的 `ffmpeg` / `ffprobe`；转写用 `mlx-whisper`。
+- 视频处理用系统的 `ffmpeg` / `ffprobe`；语音转写使用本地单一引擎 SenseVoice INT8（`sherpa-onnx==2.0.1` + 单一模型 `sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17`，Python CPU 本地离线推理，默认 2 线程，`language="zh"`，关闭 ITN）。
+- 复用用户已有本地模型目录（通过 `--model-dir` 或环境变量 `DAVINCI_AI_CUT_SENSEVOICE_MODEL_DIR` 显式指定），不硬编码个人路径，不自动联网下载，不使用云端识别 API，不引入双引擎架构。
 
 ## 目录结构
 

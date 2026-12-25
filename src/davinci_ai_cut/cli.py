@@ -1,8 +1,9 @@
 """
 描述: davinci-ai-cut 统一命令行入口。
 主要功能:
-    - 提供子命令路由（当前已实现：probe）。
-    - 统一捕获业务异常并以非零退出码向 stderr 输出明确提示。
+    - 提供子命令路由（当前已实现：probe、transcribe）。
+    - 统一捕获业务异常与参数解析错误并以退出码 1 向 stderr 输出明确提示，
+      确保退出码 2 独占代表“已完成并输出诊断 JSON，但不可用于自动剪辑”。
 """
 
 from __future__ import annotations
@@ -10,12 +11,28 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Sequence
+from typing import NoReturn
 
 from davinci_ai_cut import __version__
 from davinci_ai_cut.common.errors import DavinciAiCutError
 from davinci_ai_cut.video_probe import __main__ as video_probe_cli
+from davinci_ai_cut.video_transcribe import __main__ as video_transcribe_cli
 
 # region 命令行入口
+
+
+class _CliArgumentParser(argparse.ArgumentParser):
+    """
+    统一参数解析错误退出码为 1 的解析器子类。
+
+    功能:
+        - 避免 argparse 默认退出码 2 与业务退出码 2（诊断结果不可用于自动剪辑）冲突。
+    """
+
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        print(f"错误：参数无效：{message}", file=sys.stderr)
+        raise SystemExit(1)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -23,9 +40,9 @@ def build_parser() -> argparse.ArgumentParser:
     构建根命令行参数解析器。
 
     功能:
-        - 注册全局版本信息及当前已实现模块的子命令（probe）。
+        - 注册全局版本信息及当前已实现模块的子命令（probe、transcribe）。
     """
-    parser = argparse.ArgumentParser(
+    parser = _CliArgumentParser(
         prog="davinci-ai-cut",
         description="以用户文案为准的口播粗剪命令行工具（面向 DaVinci Resolve 免费版）。",
     )
@@ -34,7 +51,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="version",
         version=f"%(prog)s {__version__}",
     )
-    subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers = parser.add_subparsers(
+        dest="command",
+        required=True,
+        parser_class=_CliArgumentParser,
+    )
 
     probe_parser = subparsers.add_parser(
         "probe",
@@ -43,6 +64,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     video_probe_cli.configure_parser(probe_parser)
     probe_parser.set_defaults(handler=video_probe_cli.run_probe_command)
+
+    transcribe_parser = subparsers.add_parser(
+        "transcribe",
+        help="使用本地 SenseVoice INT8 执行离线语音转录与音频 PTS 时间映射审计。",
+        description="提取统一 16kHz 单声道音频、检查 PTS 连续性并输出版本化 transcript.json。",
+    )
+    video_transcribe_cli.configure_parser(transcribe_parser)
+    transcribe_parser.set_defaults(handler=video_transcribe_cli.run_transcribe_command)
 
     return parser
 
