@@ -152,6 +152,7 @@ def transcribe_video(
         path,
         meta.audio_stream_index,
         timeout=cfg.timeout,
+        audio_stream=audio_stream_detail,
     )
     packets = scan_audio_packets(
         path,

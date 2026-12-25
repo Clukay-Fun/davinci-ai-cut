@@ -128,6 +128,10 @@ uv run python -m davinci_ai_cut.video_transcribe /path/to/video.mp4 \
   - `usability` 严格区分容器时间映射失败（`time_mapping_mappable`）与 ASR 时间戳异常（`asr_timestamps_usable`）；下游校验可调用 `require_mappable_transcript` 与 `require_usable_transcript`。
   - 不可映射时仍保留有效 `wav_relative_time`，所有 `video_relative_time` 与 `video_offset` 为 `null`。
   - 分段采用 `chunk_max_ms=20000`（核心目标）、`chunk_pad_ms=300`、`hard_input_max_ms=22000`（含填充实际硬上限）；超长连续语音优先低能量谷底切分，否则受控强制切分且零样本丢失；顶层按相邻核心中点左闭右开归属窗整合，绝不按文本相同执行全局去重，不承诺完全消除所有偏移导致的边界重复或遗漏。
+  - **编辑列表（`elst`）支持边界与时间基准原则**：针对 `.mp4`/`.mov` 等 ISO BMFF 容器，使用标准库只读解析 `moov/mvhd`、`tkhd`、`hdlr`、`mdhd` 与 `elst`（替代仅靠 `ffprobe -v trace`，因 trace 不输出播放速率且会转换 `duration` 单位）。通过 `ffprobe stream.id == tkhd.track_id` 且 `handler == "soun"` 确认轨道归属；所有时间均用 `Fraction` 按各自时间基准（`segment_duration` 用 `movie_timescale`，`media_time` 用 `media_timescale`，`Skip Samples` 用 `sample_rate`，包 `pts` 用 `time_base`）统一换算为秒后闭合核验，不重复叠加空编辑段或 priming。
+    - **允许线性映射**：无 `elst`；单段正常 `1.0` 速率有效 `elst`；以及严格验证闭合的简单双段 `elst`（第 0 段 `media_time=-1` 前导空编辑段与 `audio_start_time` 一致 + 第 1 段单一连续正常 `1.0` 速率有效媒体段，与 `Skip Samples`/首包 PTS/解码 WAV 时长闭合一致）。
+    - **保守拒映（退出码 `2`）**：两个有效媒体段、中途或尾部空编辑段、3 段及以上复杂编辑列表、非 `1.0` 播放速率、轨道归属不明确、解析失败或截断、时间基准缺失、priming 不闭合、解码 WAV 时长与有效媒体段明显不一致。**不宣称支持所有 iPhone、MOV 或 MP4 编辑列表。**
+  - **粗粒度 `time_base` 量化规则**：仅在无负向重叠、单次间隙 `<= 1 tick`、`pts_span - priming` 与 `wav_duration` 偏差 `<= 2 ticks` 且任意包累计偏移相对均匀线性斜率偏离 `<= 2 ticks` 时，才将 `duration` 向下取整量化噪声豁免为非物理漂移。
   - 源文件保护覆盖规范化路径、符号链接及硬链接/`samefile`，即使指定 `--overwrite` 也严禁覆盖输入素材。
 
 ## 开发与检查

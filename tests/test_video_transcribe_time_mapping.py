@@ -19,8 +19,15 @@ import pytest
 
 from davinci_ai_cut.common.time_math import parse_rational
 from davinci_ai_cut.video_probe import ProbeConfig, probe_video
+from davinci_ai_cut.video_transcribe.audio import (
+    extract_audio_to_wav,
+    inspect_and_validate_wav,
+    managed_temp_wav,
+)
 from davinci_ai_cut.video_transcribe.models import TranscribeConfig
 from davinci_ai_cut.video_transcribe.time_mapping import (
+    EditListEntry,
+    EditListInfo,
     evaluate_time_mapping,
     inspect_edit_list_risk,
     map_wav_to_video_time,
@@ -466,9 +473,12 @@ def test_real_edit_list_and_discontinuous_ts_integration(tmp_path: Path) -> None
         ],
         check=True,
     )
-    status, supported, _reason = inspect_edit_list_risk(mp4, 1)
-    assert supported is True
-    assert status.startswith("single_elst_media_time_") or status == "no_elst_detected"
+    status_info = inspect_edit_list_risk(mp4, 1)
+    assert status_info.supported is True
+    assert (
+        status_info.status.startswith("single_elst_media_time_")
+        or status_info.status == "no_elst_detected"
+    )
 
     # 2. 二进制拼接 MPEG-TS 产生真实音频 PTS 空洞
     seg_a = tmp_path / "a.ts"
@@ -515,6 +525,481 @@ def test_real_edit_list_and_discontinuous_ts_integration(tmp_path: Path) -> None
     )
     assert tm.mappable is False
     assert tm.status == "unmapped_audio_pts_discontinuity"
+
+
+# endregion
+
+# region 阶段 2C.4：双段 elst 白名单、跨时间基准校验与量化漏洞回归
+
+
+def _build_bmff_box(box_type: bytes, payload: bytes) -> bytes:
+    """构造最小 ISO BMFF box 二进制字节串。"""
+    import struct
+
+    return struct.pack(">I4s", 8 + len(payload), box_type) + payload
+
+
+def _build_minimal_mov_bytes(
+    *,
+    movie_timescale: int,
+    tracks_spec: list[tuple[int, bytes, int, list[tuple[int, int, int, int]]]],
+) -> bytes:
+    """
+    构造含 mvhd + 多条 trak（tkhd/mdhd/hdlr/elst）的最小合法 ISO BMFF 字节流。
+
+    tracks_spec 每项为 (track_id, handler_4b, media_timescale, [(sd, mt, mr_i, mr_f), ...])。
+    """
+    import struct
+
+    mvhd_payload = struct.pack(">B3sIIII", 0, b"\x00\x00\x00", 0, 0, movie_timescale, 2000)
+    moov_children = [_build_bmff_box(b"mvhd", mvhd_payload)]
+    for tid, handler, md_ts, elst_entries in tracks_spec:
+        tkhd = _build_bmff_box(b"tkhd", struct.pack(">B3sIII", 0, b"\x00\x00\x00", 0, 0, tid))
+        mdhd = _build_bmff_box(
+            b"mdhd",
+            struct.pack(">B3sIIII", 0, b"\x00\x00\x00", 0, 0, md_ts, 48000),
+        )
+        hdlr = _build_bmff_box(b"hdlr", b"\x00" * 8 + handler + b"\x00" * 12)
+        mdia = _build_bmff_box(b"mdia", mdhd + hdlr)
+        children = tkhd + mdia
+        if elst_entries:
+            elst_body = struct.pack(">B3sI", 0, b"\x00\x00\x00", len(elst_entries))
+            for sd, mt, mr_i, mr_f in elst_entries:
+                elst_body += struct.pack(">Iihh", sd, mt, mr_i, mr_f)
+            edts = _build_bmff_box(b"edts", _build_bmff_box(b"elst", elst_body))
+            children += edts
+        moov_children.append(_build_bmff_box(b"trak", children))
+    return _build_bmff_box(b"ftyp", b"qt  \x00\x00\x00\x00") + _build_bmff_box(
+        b"moov", b"".join(moov_children)
+    )
+
+
+def test_dual_elst_allowed_cases_different_timescales_and_multi_track(tmp_path: Path) -> None:
+    """
+    验证应允许映射的情形：
+      - 无 elst 正常媒体；
+      - 单段 elst；
+      - 前导空编辑段 + 单一有效媒体段（含不同 movie/media timescale、不同偏移与 priming）；
+      - 多音轨容器中准确关联选定音轨 id，不受非选中复杂轨干扰。
+    """
+    cfg = TranscribeConfig()
+
+    # 1. 多音轨：track_id=2 为复杂 3 段 elst（未选中），track_id=3 为简单双段（选中）
+    # movie_timescale=1000, media_timescale=48000; empty=125ms(6000 ticks@48k), valid=1000ms
+    mov = tmp_path / "multi.mov"
+    mov.write_bytes(
+        _build_minimal_mov_bytes(
+            movie_timescale=1000,
+            tracks_spec=[
+                (1, b"vide", 30, [(1125, 0, 1, 0)]),
+                (2, b"soun", 48000, [(100, 0, 1, 0), (200, -1, 1, 0), (300, 5000, 1, 0)]),
+                (3, b"soun", 48000, [(125, -1, 1, 0), (1000, 2048, 1, 0)]),
+            ],
+        )
+    )
+    selected_stream = _audio_stream(
+        codec="aac",
+        time_base="1/48000",
+        sample_rate="48000",
+        start_pts=6000,
+        start_time=None,
+        duration_ts=54000,
+    )
+    selected_stream["id"] = "0x3"
+    info = inspect_edit_list_risk(mov, 2, audio_stream=selected_stream)
+    assert info.supported is True
+    assert info.track_id == 3
+    assert info.movie_timescale == 1000 and info.media_timescale == 48000
+
+    # 首包 pts = 6000 - 2048 = 3952；Skip Samples = 2048（不同 priming 数值验证）
+    pkts = _make_packets(
+        48,
+        start_pts=3952,
+        duration=1024,
+        first_side_data=[{"side_data_type": "Skip Samples", "skip_samples": 2048}],
+    )
+    tm, origin, *_ = evaluate_time_mapping(
+        video_start_time=Fraction(0, 1),
+        audio_stream=selected_stream,
+        packets=pkts,
+        wav_duration=Fraction(1005, 1000),
+        config=cfg,
+        edit_list_result=info,
+    )
+    assert tm.mappable is True
+    assert tm.edit_list_status == "leading_empty_plus_single_elst_verified"
+    assert tm.priming_consistent_with_start_pts is True
+    assert origin == Fraction(1, 8)
+    assert tm.video_offset == "1/8"
+
+    # 2. 无 elst 正常媒体
+    no_elst = tmp_path / "plain.mov"
+    no_elst.write_bytes(
+        _build_minimal_mov_bytes(
+            movie_timescale=1000,
+            tracks_spec=[(1, b"vide", 30, []), (2, b"soun", 48000, [])],
+        )
+    )
+    plain_stream = _audio_stream(codec="pcm_s16le", time_base="1/48000", start_pts=0)
+    plain_stream["id"] = "0x2"
+    plain_info = inspect_edit_list_risk(no_elst, 1, audio_stream=plain_stream)
+    assert plain_info.supported is True and plain_info.status == "no_elst_detected"
+
+
+def test_dual_elst_rejected_cases(tmp_path: Path) -> None:
+    """
+    验证全部必须拒映的情形：
+      双有效段、尾部/中途空段、3 段复杂、非 1.0 速率、轨道归属不明、容器截断、
+      前导空段与 audio_start_time 不一致、media_time 与 priming 不一致、
+      解码 WAV 时长明显不一致。
+    """
+    cfg = TranscribeConfig()
+
+    def _check_mov_reject(
+        name: str,
+        tracks_spec: list[tuple[int, bytes, int, list[tuple[int, int, int, int]]]],
+        stream_id: str | None = "0x2",
+    ) -> EditListInfo:
+        p = tmp_path / f"{name}.mov"
+        p.write_bytes(_build_minimal_mov_bytes(movie_timescale=1000, tracks_spec=tracks_spec))
+        st = _audio_stream(codec="aac", time_base="1/48000", start_pts=0)
+        if stream_id is not None:
+            st["id"] = stream_id
+        info = inspect_edit_list_risk(p, 1, audio_stream=st)
+        assert info.supported is False, f"{name} 应当拒映"
+        return info
+
+    # 1. 两个有效媒体段
+    assert (
+        _check_mov_reject(
+            "two_valid",
+            [(2, b"soun", 48000, [(500, 0, 1, 0), (500, 1024, 1, 0)])],
+        ).status
+        == "two_valid_media_segments_elst"
+    )
+    # 2. 尾部空编辑段
+    assert (
+        _check_mov_reject(
+            "trailing_empty",
+            [(2, b"soun", 48000, [(500, 0, 1, 0), (500, -1, 1, 0)])],
+        ).status
+        == "trailing_empty_edit_elst"
+    )
+    # 3. 3 段复杂（含中途空段）
+    assert (
+        _check_mov_reject(
+            "three_seg",
+            [(2, b"soun", 48000, [(100, -1, 1, 0), (400, 0, 1, 0), (100, -1, 1, 0)])],
+        ).status
+        == "multi_segment_elst"
+    )
+    # 4. 非正常播放速率（2.0x 或小数部分非 0）
+    assert (
+        _check_mov_reject(
+            "rate_2x",
+            [(2, b"soun", 48000, [(100, -1, 1, 0), (900, 0, 2, 0)])],
+        ).status
+        == "non_unit_media_rate"
+    )
+    assert (
+        _check_mov_reject(
+            "rate_frac",
+            [(2, b"soun", 48000, [(100, -1, 1, 0), (900, 0, 1, 1)])],
+        ).status
+        == "non_unit_media_rate"
+    )
+    # 5. 轨道归属不明确（缺失 id / 指向 vide 轨 / 重复 track_id）
+    assert (
+        _check_mov_reject(
+            "missing_id", [(2, b"soun", 48000, [(500, 0, 1, 0)])], stream_id=None
+        ).status
+        == "track_attribution_ambiguous"
+    )
+    assert (
+        _check_mov_reject(
+            "wrong_handler", [(2, b"vide", 30, [(500, 0, 1, 0)])], stream_id="0x2"
+        ).status
+        == "track_attribution_ambiguous"
+    )
+    assert (
+        _check_mov_reject(
+            "dup_track_id",
+            [(2, b"soun", 48000, [(500, 0, 1, 0)]), (2, b"soun", 48000, [(500, 0, 1, 0)])],
+        ).status
+        == "track_attribution_ambiguous"
+    )
+
+    # 6. 容器截断/损坏绝不能当成“无编辑列表”
+    corrupt = tmp_path / "corrupt.mov"
+    corrupt.write_bytes(b"\x00\x00\x00\x20moov\x00\x00")
+    st_corrupt = _audio_stream()
+    st_corrupt["id"] = "0x2"
+    c_info = inspect_edit_list_risk(corrupt, 1, audio_stream=st_corrupt)
+    assert c_info.supported is False and c_info.status == "elst_parse_failed"
+
+    # 7. movie_timescale 缺失/非正
+    bad_info = EditListInfo(
+        status="leading_empty_plus_single_elst_candidate",
+        supported=True,
+        movie_timescale=None,
+        media_timescale=48000,
+        track_id=2,
+        entries=(EditListEntry(100, -1, 1, 0), EditListEntry(1000, 1024, 1, 0)),
+    )
+    pkts_ok = _make_packets(
+        48,
+        start_pts=3776,
+        duration=1024,
+        first_side_data=[{"side_data_type": "Skip Samples", "skip_samples": 1024}],
+    )
+    st_aac = _audio_stream(codec="aac", time_base="1/48000", start_pts=4800, start_time=None)
+    tm_ts, *_ = evaluate_time_mapping(
+        video_start_time=Fraction(0, 1),
+        audio_stream=st_aac,
+        packets=pkts_ok,
+        wav_duration=Fraction(1, 1),
+        config=cfg,
+        edit_list_result=bad_info,
+    )
+    assert tm_ts.mappable is False and tm_ts.status == "unmapped_edit_list_unsupported"
+
+    # 8. 前导空段时长（100ms）与音频起始时间（200ms）不一致
+    mismatch_origin = EditListInfo(
+        status="leading_empty_plus_single_elst_candidate",
+        supported=True,
+        movie_timescale=1000,
+        media_timescale=48000,
+        track_id=2,
+        entries=(EditListEntry(100, -1, 1, 0), EditListEntry(1000, 1024, 1, 0)),
+    )
+    st_200ms = _audio_stream(codec="aac", time_base="1/48000", start_pts=9600, start_time=None)
+    tm_org, *_ = evaluate_time_mapping(
+        video_start_time=Fraction(0, 1),
+        audio_stream=st_200ms,
+        packets=_make_packets(
+            48,
+            start_pts=8576,
+            duration=1024,
+            first_side_data=[{"side_data_type": "Skip Samples", "skip_samples": 1024}],
+        ),
+        wav_duration=Fraction(1, 1),
+        config=cfg,
+        edit_list_result=mismatch_origin,
+    )
+    assert tm_org.mappable is False and tm_org.edit_list_status == "dual_elst_origin_mismatch"
+
+    # 9. media_time（1024）与 Skip Samples（2112）不一致
+    tm_pm, *_ = evaluate_time_mapping(
+        video_start_time=Fraction(0, 1),
+        audio_stream=st_aac,
+        packets=_make_packets(
+            48,
+            start_pts=2688,
+            duration=1024,
+            first_side_data=[{"side_data_type": "Skip Samples", "skip_samples": 2112}],
+        ),
+        wav_duration=Fraction(1, 1),
+        config=cfg,
+        edit_list_result=EditListInfo(
+            status="leading_empty_plus_single_elst_candidate",
+            supported=True,
+            movie_timescale=1000,
+            media_timescale=48000,
+            track_id=2,
+            entries=(EditListEntry(100, -1, 1, 0), EditListEntry(1000, 1024, 1, 0)),
+        ),
+    )
+    assert tm_pm.mappable is False and tm_pm.edit_list_status == "elst_priming_mismatch"
+
+    # 10. 解码 WAV 时长（0.800s）与有效媒体段（1.000s）明显不一致
+    tm_dur, *_ = evaluate_time_mapping(
+        video_start_time=Fraction(0, 1),
+        audio_stream=st_aac,
+        packets=pkts_ok,
+        wav_duration=Fraction(4, 5),
+        config=cfg,
+        edit_list_result=EditListInfo(
+            status="leading_empty_plus_single_elst_candidate",
+            supported=True,
+            movie_timescale=1000,
+            media_timescale=48000,
+            track_id=2,
+            entries=(EditListEntry(100, -1, 1, 0), EditListEntry(1000, 1024, 1, 0)),
+        ),
+    )
+    assert tm_dur.mappable is False and tm_dur.edit_list_status == "decoded_wav_duration_mismatch"
+
+
+def test_coarse_quantization_canceling_and_mixed_burst_rejected() -> None:
+    """
+    验证第七节：
+      - 连续 +1ms×12 后 -1ms×12（净漂移为 0、中途 +12ms）必须拒绝；
+      - 正常均匀量化与突发 +1ms 间隙混合（总时长凑巧守恒）必须拒绝。
+    """
+    cfg = TranscribeConfig(pts_gap_threshold_ms=5.0, pts_drift_threshold_ms=10.0)
+    stream = _audio_stream(codec="pcm_s16le", time_base="1/1000", start_pts=0)
+
+    # 1. +1ms×12 再 -1ms×12（max_abs_gap_ticks == 1, final_net_drift == 0, 中途 +12ms）
+    gaps_cancel: dict[int, int] = {i: 1 for i in range(1, 13)}
+    gaps_cancel.update({i: -1 for i in range(13, 25)})
+    pkts_cancel = _make_packets(26, duration=21, gaps_at=gaps_cancel)
+    # 故意令 wav_duration 与 pts_span 一致，确保不是靠总跨度差拦住的
+    pts_span_ms = (pkts_cancel[-1]["pts"] + pkts_cancel[-1]["duration"]) - pkts_cancel[0]["pts"]
+    tm_cancel, *_ = evaluate_time_mapping(
+        video_start_time=Fraction(0, 1),
+        audio_stream=stream,
+        packets=pkts_cancel,
+        wav_duration=Fraction(pts_span_ms, 1000),
+        config=cfg,
+    )
+    assert tm_cancel.mappable is False
+    assert tm_cancel.status == "unmapped_audio_pts_discontinuity"
+    assert tm_cancel.final_net_drift == "0/1"
+    assert tm_cancel.max_abs_cumulative_drift == "3/250"
+
+    # 2. 突发混合：前 12 包连续 +1ms，后 36 包全是 0（总跨度凑巧匹配 wav_duration）
+    gaps_burst = {i: 1 for i in range(1, 13)}
+    pkts_burst = _make_packets(48, duration=21, gaps_at=gaps_burst)
+    span_burst_ms = (pkts_burst[-1]["pts"] + pkts_burst[-1]["duration"]) - pkts_burst[0]["pts"]
+    tm_burst, *_ = evaluate_time_mapping(
+        video_start_time=Fraction(0, 1),
+        audio_stream=stream,
+        packets=pkts_burst,
+        wav_duration=Fraction(span_burst_ms, 1000),
+        config=cfg,
+    )
+    assert tm_burst.mappable is False
+    assert tm_burst.status == "unmapped_audio_pts_discontinuity"
+
+
+def test_synth_dual_elst_pulse_decoding_integration(tmp_path: Path) -> None:
+    """
+    合成双脉冲真实 FFmpeg 解码验证：
+      构造含“前导空编辑段(media_time=-1) + 有效媒体段(media_time>=0)”的双段 elst MOV，
+      验证提取 WAV 后两个脉冲的映射结果均精确无重复叠加空段或 priming。
+    """
+    import math
+    import struct
+    import wave
+
+    assert shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
+    sr = 48_000
+    total = sr * 2
+    samples = [0] * total
+    for t_sec in (0.4, 1.3):
+        s_idx = int(t_sec * sr)
+        for i in range(int(0.04 * sr)):
+            samples[s_idx + i] = int(0.8 * 32767 * math.sin(2.0 * math.pi * 1000.0 * i / sr))
+    pulse_wav = tmp_path / "pulse.wav"
+    with wave.open(str(pulse_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(struct.pack(f"<{total}h", *samples))
+
+    # 先编出带 AAC priming 的基准 MP4，再以 -itsoffset 0.150 + -c:a copy 构造双段 elst MOV
+    base_mp4 = tmp_path / "base_aac.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=160x120:r=30:d=2.0",
+            "-i",
+            str(pulse_wav),
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ar",
+            "48000",
+            "-b:a",
+            "128k",
+            str(base_mp4),
+        ],
+        check=True,
+    )
+    dual_mov = tmp_path / "dual_elst_priming.mov"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=160x120:r=30:d=2.3",
+            "-itsoffset",
+            "0.150",
+            "-i",
+            str(base_mp4),
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "copy",
+            str(dual_mov),
+        ],
+        check=True,
+    )
+    meta = probe_video(dual_mov, config=ProbeConfig(deep_vfr=False))
+    assert meta.audio_stream_index is not None
+    a_stream = probe_audio_stream_detail(dual_mov, meta.audio_stream_index)
+    info = inspect_edit_list_risk(dual_mov, meta.audio_stream_index, audio_stream=a_stream)
+    assert info.supported is True
+    assert len(info.entries) == 2 and info.entries[0].media_time == -1
+    assert info.entries[1].media_time >= 0
+
+    pkts = scan_audio_packets(dual_mov, meta.audio_stream_index)
+    with managed_temp_wav() as out_wav:
+        extract_audio_to_wav(dual_mov, meta.audio_stream_index, out_wav)
+        _sr, _ch, _sw, nframes, wav_dur = inspect_and_validate_wav(out_wav)
+        tm, origin, *_ = evaluate_time_mapping(
+            video_start_time=parse_rational(meta.video_start_time),
+            audio_stream=a_stream,
+            packets=pkts,
+            wav_duration=wav_dur,
+            config=TranscribeConfig(),
+            edit_list_result=info,
+        )
+        assert tm.mappable is True
+        assert tm.edit_list_status == "leading_empty_plus_single_elst_verified"
+        assert origin == parse_rational(meta.audio_start_time)
+
+        # 实测解码 WAV 中的双脉冲起点并映射至视频相对时间（预期：550ms 与 1450ms）
+        with wave.open(str(out_wav), "rb") as wf:
+            raw = wf.readframes(nframes)
+        pcm = struct.unpack(f"<{nframes}h", raw)
+        peak = max(abs(x) for x in pcm)
+        thresh = int(peak * 0.25)
+        onsets_ms: list[float] = []
+        in_p = False
+        last_hi = -10_000
+        for idx, val in enumerate(pcm):
+            if abs(val) >= thresh:
+                if not in_p:
+                    onsets_ms.append(idx / 16_000 * 1000.0)
+                    in_p = True
+                last_hi = idx
+            elif in_p and idx - last_hi >= 320:
+                in_p = False
+        assert len(onsets_ms) == 2
+        offset_ms = float(Fraction(tm.video_offset or "0/1")) * 1000.0
+        mapped_ms = [round(t + offset_ms, 2) for t in onsets_ms]
+        assert mapped_ms[0] == pytest.approx(550.0, abs=2.0)
+        assert mapped_ms[1] == pytest.approx(1450.0, abs=2.0)
 
 
 # endregion
