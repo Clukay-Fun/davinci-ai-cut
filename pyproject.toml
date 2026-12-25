@@ -9,7 +9,9 @@ description = "以用户文案为准的口播粗剪命令行工具（面向 DaVi
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.12,<3.13"
-dependencies = []
+dependencies = [
+    "sherpa-onnx==2.0.1",
+]
 
 [project.scripts]
 davinci-ai-cut = "davinci_ai_cut.cli:main"
