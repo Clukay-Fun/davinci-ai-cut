@@ -17,7 +17,9 @@ import pytest
 from davinci_ai_cut.common.errors import InputMediaError
 from davinci_ai_cut.video_transcribe.models import ChunkTokenRaw, TranscribeConfig
 from davinci_ai_cut.video_transcribe.speech_regions import (
+    FALLBACK_METHOD_FULL_AUDIO,
     assign_tokens_with_ownership,
+    compute_rms_windows,
     detect_speech_regions,
     plan_chunks,
 )
@@ -74,11 +76,13 @@ def test_speech_regions_silence_single_multi_low_vol_and_transient() -> None:
     cfg = TranscribeConfig()
     sr = 16_000
 
-    # 全静音
+    # 全静音（严格全零）：不生成兜底 ASR 区域，但保留不可直接自动剪辑的安全提示
     silent = array.array("f", [0.0] * sr)
-    regs, _diag, warns = detect_speech_regions(silent, sr, cfg)
+    regs, diag, warns = detect_speech_regions(silent, sr, cfg)
     assert regs == []
-    assert any("全静音" in w for w in warns)
+    assert diag["fallback_applied"] is False
+    assert diag["fallback_strategy"] == "digital_silence_marked_unusable"
+    assert any("全静音" in w and "不可直接自动剪辑" in w for w in warns)
 
     # 短停顿 100ms 合并，长停顿 300ms 断开
     multi = _make_audio(3.0, [(0.2, 0.8, 0.3), (0.9, 1.3, 0.3), (1.6, 2.2, 0.3)], sr=sr)
@@ -94,6 +98,119 @@ def test_speech_regions_silence_single_multi_low_vol_and_transient() -> None:
     assert len(regs3) == 2
     assert any("音量偏低" in w for w in warns3)
     assert any("短于 120ms" in w for w in warns3)
+
+
+def test_compute_rms_windows_short_and_incomplete_tail() -> None:
+    """
+    验证 compute_rms_windows 与 detect_speech_regions 不丢弃末尾不足 20ms 的样本：
+      - 空音频返回空序列且带诊断警告；
+      - 1ms / 10ms / 19ms / 20ms 纯音均返回 1 个窗口并检出不越界区域；
+      - 语音位于音频尾部且尾部不足 20ms 时可被检出且终点精确等于总样本数。
+    """
+    cfg = TranscribeConfig()
+    sr = 16_000
+
+    # 空音频
+    empty = array.array("f")
+    e_rms, e_win = compute_rms_windows(empty, sr, window_ms=20)
+    assert e_rms == [] and e_win == 320
+    e_regs, e_diag, e_warns = detect_speech_regions(empty, sr, cfg)
+    assert e_regs == []
+    assert e_diag["fallback_strategy"] == "empty_audio_no_region"
+    assert any("为空" in w for w in e_warns)
+
+    # 1ms / 10ms / 19ms / 20ms 纯音（使用高频率保证 1ms=16 样本也有完整多周期正弦能量）
+    for dur_ms in (1, 10, 19, 20):
+        n = sr * dur_ms // 1000
+        tone = array.array(
+            "f",
+            [0.3 * math.sin(2.0 * math.pi * 2000.0 * i / sr) for i in range(n)],
+        )
+        rms_vals, win = compute_rms_windows(tone, sr, window_ms=20)
+        assert win == 320
+        assert len(rms_vals) == 1
+        assert rms_vals[0] > cfg.rms_min_threshold
+
+        regs, diag, _warns = detect_speech_regions(tone, sr, cfg)
+        assert regs == [(0, n)]
+        assert diag["raw_region_count"] == 1
+        assert diag["fallback_applied"] is False
+        chunks, sr_recs, _pw = plan_chunks(tone, sr, regs, cfg)
+        assert len(chunks) == 1 and len(sr_recs) == 1
+        assert chunks[0].input_start_sample == 0
+        assert chunks[0].input_end_sample == n
+
+    # 语音仅位于尾部且长度不足 20ms（500ms 静音 + 10ms / 19ms 纯音）
+    for tail_ms in (10, 19):
+        prefix_n = sr * 500 // 1000
+        tail_n = sr * tail_ms // 1000
+        buf = array.array("f", [0.0] * (prefix_n + tail_n))
+        for i in range(tail_n):
+            buf[prefix_n + i] = 0.3 * math.sin(2.0 * math.pi * 2000.0 * i / sr)
+
+        rms_vals, _win = compute_rms_windows(buf, sr, window_ms=20)
+        assert len(rms_vals) == 26  # 25 个完整 20ms 窗 + 1 个不完整尾窗
+        assert all(v == 0.0 for v in rms_vals[:25])
+        assert rms_vals[25] > cfg.rms_min_threshold
+
+        regs, diag, _warns = detect_speech_regions(buf, sr, cfg)
+        assert regs == [(prefix_n, prefix_n + tail_n)]
+        assert diag["raw_region_count"] == 1
+        assert diag["fallback_applied"] is False
+        chunks, sr_recs, _pw = plan_chunks(buf, sr, regs, cfg)
+        assert len(chunks) == 1 and len(sr_recs) == 1
+        assert chunks[0].core_start_sample == prefix_n
+        assert chunks[0].core_end_sample == prefix_n + tail_n
+        assert chunks[0].input_end_sample == prefix_n + tail_n
+
+
+def test_detect_speech_regions_low_volume_fallback_contract() -> None:
+    """
+    验证全段 RMS 为 0.001 / 0.003 / 0.004 的低音量输入不会静默返回空区域，
+    且兜底策略在 region.method、chunk.warnings 与全局 warnings 中完整可审计。
+    """
+    cfg = TranscribeConfig()
+    sr = 16_000
+
+    for target_rms in (0.001, 0.003, 0.004):
+        amp = target_rms * math.sqrt(2.0)
+        tone = _make_audio(1.0, [(0.0, 1.0, amp)], sr=sr)
+        regs, diag, warns = detect_speech_regions(tone, sr, cfg)
+        assert regs == [(0, sr)]
+        assert diag["rms_max"] > 0.0
+        assert warns  # 兜底或低音量均须保留警告
+
+        if target_rms < cfg.rms_min_threshold:
+            assert diag["raw_region_count"] == 0
+            assert diag["fallback_applied"] is True
+            assert diag["fallback_strategy"] == FALLBACK_METHOD_FULL_AUDIO
+            assert any("兜底策略" in w for w in warns)
+
+        region_method = FALLBACK_METHOD_FULL_AUDIO if diag["fallback_applied"] else None
+        chunks, sr_recs, _pw = plan_chunks(tone, sr, regs, cfg, region_method=region_method)
+        assert len(chunks) == 1 and len(sr_recs) == 1
+        assert chunks[0].core_start_sample == 0 and chunks[0].core_end_sample == sr
+        if diag["fallback_applied"]:
+            assert sr_recs[0].method == FALLBACK_METHOD_FULL_AUDIO
+            assert any("兜底 ASR 策略" in w for w in chunks[0].warnings)
+
+    # 超长（25s）低音量音频触发兜底后仍须遵守 hard_input_max_ms 硬上限
+    long_low = _make_audio(25.0, [(0.0, 25.0, 0.001 * math.sqrt(2.0))], sr=sr)
+    l_regs, l_diag, l_warns = detect_speech_regions(long_low, sr, cfg)
+    assert l_regs == [(0, len(long_low))]
+    assert l_diag["fallback_applied"] is True
+    assert any("兜底策略" in w for w in l_warns)
+    l_chunks, l_recs, _lpw = plan_chunks(
+        long_low,
+        sr,
+        l_regs,
+        cfg,
+        region_method=FALLBACK_METHOD_FULL_AUDIO,
+    )
+    assert len(l_chunks) >= 2
+    assert all(r.method == FALLBACK_METHOD_FULL_AUDIO for r in l_recs)
+    hard_limit_samples = int(cfg.hard_input_max_ms * sr / 1000)
+    assert all((c.input_end_sample - c.input_start_sample) <= hard_limit_samples for c in l_chunks)
 
 
 def test_long_continuous_speech_48s_forced_and_low_energy_splits_c01() -> None:

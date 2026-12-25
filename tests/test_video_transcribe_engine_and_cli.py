@@ -38,6 +38,7 @@ from davinci_ai_cut.video_transcribe.engine import (
     audit_chunk_result,
     resolve_and_validate_model_dir,
 )
+from davinci_ai_cut.video_transcribe.speech_regions import FALLBACK_METHOD_FULL_AUDIO
 
 # region Fake Recognizer 与辅助工具
 
@@ -96,10 +97,8 @@ def _make_fake_model_dir(base: Path) -> Path:
     return mdir
 
 
-def _gen_tone_video(
-    path: Path, *, duration: float = 1.0, freq: int = 440, amp: float = 0.5
-) -> None:
-    """用 ffmpeg 生成带音轨的临时测试视频。"""
+def _gen_exact_expr_video(path: Path, *, duration: float, expr: str, sr: int = 16000) -> None:
+    """用 ffmpeg aevalsrc 生成精确幅值波形的临时测试视频。"""
     assert shutil.which("ffmpeg") is not None
     subprocess.run(
         [
@@ -114,9 +113,7 @@ def _gen_tone_video(
             "-f",
             "lavfi",
             "-i",
-            f"sine=frequency={freq}:sample_rate=48000:duration={duration}",
-            "-filter:a",
-            f"volume={amp}",
+            f"aevalsrc='{expr}':s={sr}:d={duration}",
             "-c:v",
             "libx264",
             "-pix_fmt",
@@ -127,6 +124,13 @@ def _gen_tone_video(
         ],
         check=True,
     )
+
+
+def _gen_tone_video(
+    path: Path, *, duration: float = 1.0, freq: int = 440, amp: float = 0.5
+) -> None:
+    """用 ffmpeg 生成带音轨的临时测试视频。"""
+    _gen_exact_expr_video(path, duration=duration, expr=f"{amp}*sin(2*PI*{freq}*t)")
 
 
 # endregion
@@ -307,7 +311,7 @@ def test_transcribe_video_normal_and_silence_and_unusable_distinction(tmp_path: 
     # JSON 仍严格符合 allow_nan=False
     assert "NaN" in json.loads(nan_res.to_json())["tokens"][0]["native_timestamp_raw"]
 
-    # 全静音视频：合法空转录且不加载模型
+    # 全静音视频（严格全零）：不加载模型，且必须明确标记为不可直接自动剪辑
     silent = tmp_path / "silent.mkv"
     _gen_tone_video(silent, duration=0.8, freq=440, amp=0.0)
     silent = silent.with_suffix(".mkv")
@@ -316,7 +320,7 @@ def test_transcribe_video_normal_and_silence_and_unusable_distinction(tmp_path: 
     def never_called(_p: Path, _c: TranscribeConfig) -> Any:
         nonlocal silent_loads
         silent_loads += 1
-        raise AssertionError("全静音不应触发推理加载")
+        raise AssertionError("严格全零静音不应触发推理加载")
 
     silent_res = transcribe_video(silent, config=cfg, recognizer_factory=never_called)
     assert silent_loads == 0
@@ -324,7 +328,96 @@ def test_transcribe_video_normal_and_silence_and_unusable_distinction(tmp_path: 
     assert silent_res.text == ""
     assert silent_res.tokens == []
     assert silent_res.chunks == []
-    assert silent_res.usability.status == "usable"
+    assert silent_res.usability.status == "unusable_no_speech_region"
+    assert silent_res.usability.usable_for_auto_cut is False
+    assert any("全静音" in w and "不可直接自动剪辑" in w for w in silent_res.warnings)
+    with pytest.raises(TranscriptUnusableError, match="unusable_no_speech_region"):
+        require_usable_transcript(silent_res)
+
+
+def test_transcribe_video_low_volume_and_tail_audio_safety_contract(tmp_path: Path) -> None:
+    """
+    端到端验证低音量（RMS=0.001/0.003/0.004）与短音频/不足 20ms 尾音不会静默漏检：
+      - 低音量无超阈值区域时生成完整音频兜底 ASR 区域与 chunk，并保留 warning；
+      - 兜底 ASR 仍返回空转录时标记 unusable_no_speech_region，禁止静默自动剪辑；
+      - 兜底 ASR 识别出有效口播时保留文本与 warning 且不伪造 token 结束时间；
+      - 19ms 短纯音与 500ms 静音 + 10ms 尾音均至少形成 1 个区域与 chunk 且不越界。
+    """
+    mdir = _make_fake_model_dir(tmp_path)
+    cfg = TranscribeConfig(model_dir=str(mdir))
+
+    def empty_factory(_p: Path, _c: TranscribeConfig) -> _FakeRecognizer:
+        return _FakeRecognizer([_FakeResult("", [], [], [])])
+
+    for target_rms in (0.001, 0.003, 0.004):
+        amp = target_rms * math.sqrt(2.0)
+        video = tmp_path / f"low_rms_{str(target_rms).replace('.', '_')}.mkv"
+        _gen_exact_expr_video(video, duration=0.8, expr=f"{amp}*sin(2*PI*440*t)")
+        res = transcribe_video(video, config=cfg, recognizer_factory=empty_factory)
+        assert len(res.speech_regions) >= 1
+        assert len(res.chunks) >= 1
+        assert res.engine.model_loaded is True
+        assert res.warnings
+        if target_rms < cfg.rms_min_threshold:
+            assert res.speech_regions[0].method == FALLBACK_METHOD_FULL_AUDIO
+            assert any("兜底策略" in w for w in res.warnings)
+            assert any("兜底 ASR 策略" in w for w in res.chunks[0].warnings)
+            assert res.usability.status == "unusable_no_speech_region"
+            assert res.usability.usable_for_auto_cut is False
+            with pytest.raises(TranscriptUnusableError, match="unusable_no_speech_region"):
+                require_usable_transcript(res)
+        elif res.speech_regions[0].method == FALLBACK_METHOD_FULL_AUDIO:
+            assert res.usability.status == "unusable_no_speech_region"
+            assert res.usability.usable_for_auto_cut is False
+        else:
+            assert any("音量偏低" in w for w in res.warnings)
+
+    # 低音量 0.001 下兜底 ASR 识别出有效口播：文本、区域、chunk 与 warning 均完整保留
+    low_voiced = tmp_path / "low_rms_0_001.mkv"
+    voiced_res = transcribe_video(
+        low_voiced,
+        config=cfg,
+        recognizer_factory=lambda _p, _c: _FakeRecognizer(
+            [_FakeResult("你好", ["你", "好"], [0.12, 0.36], [])]
+        ),
+    )
+    assert voiced_res.text == "你好"
+    assert len(voiced_res.speech_regions) == 1
+    assert voiced_res.speech_regions[0].method == FALLBACK_METHOD_FULL_AUDIO
+    assert len(voiced_res.chunks) == 1
+    assert any("兜底策略" in w for w in voiced_res.warnings)
+    assert any("兜底 ASR 策略" in w for w in voiced_res.chunks[0].warnings)
+    assert all(t.native_end_time is None for t in voiced_res.tokens)
+    assert voiced_res.usability.usable_for_auto_cut is True
+
+    # 19ms 短纯音端到端
+    short_19ms = tmp_path / "short_19ms.mkv"
+    _gen_exact_expr_video(short_19ms, duration=0.019, expr="0.3*sin(2*PI*2000*t)")
+    short_res = transcribe_video(
+        short_19ms,
+        config=cfg,
+        recognizer_factory=empty_factory,
+    )
+    assert len(short_res.speech_regions) >= 1
+    assert len(short_res.chunks) >= 1
+    assert Fraction(short_res.speech_regions[-1].end_time) <= Fraction(short_res.audio.duration)
+
+    # 500ms 静音 + 10ms 尾音（尾部不足 20ms）端到端
+    tail_10ms = tmp_path / "tail_10ms.mkv"
+    _gen_exact_expr_video(
+        tail_10ms,
+        duration=0.51,
+        expr="if(gte(t,0.5),0.3*sin(2*PI*2000*t),0)",
+    )
+    tail_res = transcribe_video(
+        tail_10ms,
+        config=cfg,
+        recognizer_factory=empty_factory,
+    )
+    assert len(tail_res.speech_regions) == 1
+    assert len(tail_res.chunks) == 1
+    assert Fraction(tail_res.speech_regions[0].start_time) == Fraction(1, 2)
+    assert Fraction(tail_res.speech_regions[0].end_time) <= Fraction(tail_res.audio.duration)
 
 
 def test_cli_exit_codes_pure_audio_and_no_probe_json(

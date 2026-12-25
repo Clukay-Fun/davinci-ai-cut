@@ -40,6 +40,7 @@ UsabilityStatus = Literal[
     "usable",
     "unusable_time_mapping",
     "unusable_asr_timestamps",
+    "unusable_no_speech_region",
     "unusable_both",
 ]
 

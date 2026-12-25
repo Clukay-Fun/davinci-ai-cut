@@ -96,7 +96,7 @@ def compute_rms_windows(
     window_ms: int = 20,
 ) -> tuple[list[float], int]:
     """
-    计算非重叠固定窗口 RMS 能量序列（忽略末尾不足一窗的残段，与旧实现一致）。
+    计算非重叠固定窗口 RMS 能量序列（末尾不足一窗时按实际样本数计算，不丢弃尾段）。
 
     参数:
         - samples: 归一化 float32 音频样点序列。
@@ -104,18 +104,28 @@ def compute_rms_windows(
         - window_ms: 窗口时长（毫秒），默认 20。
 
     功能:
-        - 返回 (rms_values, window_samples)。
+        - 空音频返回 ([], window_samples)。
+        - 音频长度小于单个窗口时仍返回 1 个基于全部实际样本的 RMS 值。
+        - 索引严格钳制在 len(samples) 内，不产生越界，也不做会稀释短尾音能量的零填充。
     """
     win = max(1, round(sample_rate * window_ms / 1000.0))
+    total_samples = len(samples)
+    if total_samples == 0:
+        return [], win
+
     rms_values: list[float] = []
-    limit = len(samples) - win + 1
-    for i in range(0, limit, win):
+    for i in range(0, total_samples, win):
+        end = min(i + win, total_samples)
+        count = end - i
         total_sq = 0.0
-        for j in range(i, i + win):
+        for j in range(i, end):
             val = samples[j]
             total_sq += val * val
-        rms_values.append(math.sqrt(total_sq / win))
+        rms_values.append(math.sqrt(total_sq / count))
     return rms_values, win
+
+
+FALLBACK_METHOD_FULL_AUDIO = "full_audio_fallback_no_rms_region"
 
 
 def detect_speech_regions(
@@ -132,23 +142,37 @@ def detect_speech_regions(
         - config: 转录配置阈值。
 
     功能:
-        - 与旧项目 Media Workspace 逻辑一致：20ms RMS、p95×10%、下限 0.004、
+        - 基于 20ms RMS（含末尾不完整窗口）、p95×10%、下限 0.004 检测语音区域，
           静音间隙严格小于 min_silence_ms 时合并。
-        - 输出低音量语音、孤立短瞬态杂音风险诊断提示。
+        - 当未检测到高于 RMS 阈值的区域时采用安全兜底策略：
+          - 若存在非零信号（如低音量真实口播），生成完整音频兜底 ASR 区域 [0, total_samples)；
+          - 若为空音频或严格全零静音，不触发无效推理，由下游标记为不可自动剪辑。
         - 返回 (regions_in_samples, diagnostics, warnings)。
     """
+    total_samples = len(samples)
     rms_values, win = compute_rms_windows(samples, sample_rate, window_ms=config.rms_window_ms)
+    win_ms = (win / sample_rate) * 1000.0
     if not rms_values:
         return (
             [],
-            {"rms_p95": 0.0, "rms_threshold": config.rms_min_threshold, "window_samples": win},
-            [],
+            {
+                "rms_p95": 0.0,
+                "rms_max": 0.0,
+                "rms_threshold": round(config.rms_min_threshold, 6),
+                "window_ms": win_ms,
+                "window_samples": win,
+                "raw_region_count": 0,
+                "merged_region_count": 0,
+                "fallback_applied": False,
+                "fallback_strategy": "empty_audio_no_region",
+            },
+            ["音频为空（0 个样本），未检测到语音区域，不得直接作为可自动剪辑结果。"],
         )
 
     sorted_rms = sorted(rms_values)
     p95 = sorted_rms[int((len(sorted_rms) - 1) * 0.95)]
+    max_rms = sorted_rms[-1]
     threshold = max(p95 * config.rms_p95_ratio, config.rms_min_threshold)
-    win_ms = (win / sample_rate) * 1000.0
 
     raw_regions: list[tuple[int, int]] = []
     start_idx = -1
@@ -156,10 +180,10 @@ def detect_speech_regions(
         if val >= threshold and start_idx < 0:
             start_idx = idx
         elif val < threshold and start_idx >= 0:
-            raw_regions.append((start_idx * win, idx * win))
+            raw_regions.append((start_idx * win, min(total_samples, idx * win)))
             start_idx = -1
     if start_idx >= 0:
-        raw_regions.append((start_idx * win, len(rms_values) * win))
+        raw_regions.append((start_idx * win, total_samples))
 
     min_silence_samples = round(config.min_silence_ms * sample_rate / 1000.0)
     merged: list[tuple[int, int]] = []
@@ -169,13 +193,29 @@ def detect_speech_regions(
         else:
             merged.append((r_start, r_end))
 
-    # 全零或全低于阈值时，末尾样本钳制无需担心越界
-    total_samples = len(samples)
     clamped = [(max(0, s), min(total_samples, e)) for s, e in merged if e > s]
 
     warnings: list[str] = []
+    fallback_applied = False
+    fallback_strategy: str | None = None
     if not clamped:
-        warnings.append("未检测到高于 RMS 阈值的语音区域，按全静音返回空转录结果。")
+        if max_rms > 0.0:
+            # 含非零信号但低于 RMS 阈值：禁止静默视作全静音，兜底送入完整音频给 ASR
+            clamped = [(0, total_samples)]
+            fallback_applied = True
+            fallback_strategy = FALLBACK_METHOD_FULL_AUDIO
+            warnings.append(
+                "未检测到高于 RMS 阈值的语音区域，但音频包含非零信号"
+                f"（rms_max={max_rms:.5f}，rms_p95={p95:.5f}，阈值={threshold:.5f}），"
+                "已采用兜底策略：生成完整音频 ASR 区域以防漏检低音量口播。"
+            )
+        else:
+            # 全部采样严格为零：不浪费算力执行 ASR，但明确标记禁止直接自动剪辑
+            fallback_strategy = "digital_silence_marked_unusable"
+            warnings.append(
+                "未检测到高于 RMS 阈值的语音区域（全部采样为零，严格全静音），"
+                "未生成兜底 ASR 区域；为防止空转录被静默误用，已标记为不可直接自动剪辑。"
+            )
     else:
         if p95 < config.rms_min_threshold * 3.0:
             warnings.append(
@@ -191,11 +231,14 @@ def detect_speech_regions(
 
     diagnostics: dict[str, Any] = {
         "rms_p95": round(p95, 6),
+        "rms_max": round(max_rms, 6),
         "rms_threshold": round(threshold, 6),
         "window_ms": win_ms,
         "window_samples": win,
         "raw_region_count": len(raw_regions),
         "merged_region_count": len(clamped),
+        "fallback_applied": fallback_applied,
+        "fallback_strategy": fallback_strategy,
     }
     return clamped, diagnostics, warnings
 
@@ -313,6 +356,8 @@ def plan_chunks(
     sample_rate: int,
     regions: list[tuple[int, int]],
     config: TranscribeConfig,
+    *,
+    region_method: str | None = None,
 ) -> tuple[list[PlannedChunk], list[SpeechRegion], list[str]]:
     """
     将声学语音区域合并并受控切分为符合硬上限的分段及归属窗（约束 C01 + C02）。
@@ -322,6 +367,7 @@ def plan_chunks(
         - sample_rate: 采样率（Hz）。
         - regions: detect_speech_regions 输出的 (start_sample, end_sample) 列表。
         - config: 转录配置。
+        - region_method: 可选区域来源标记；未传时按默认 RMS 方法名写入。
 
     功能:
         - 计算 max_core_samples = min(chunk_max_samples, hard_input_max_samples - 2 * pad_samples)。
@@ -404,6 +450,11 @@ def plan_chunks(
         right_inclusive = idx == len(grouped) - 1
 
         c_warnings: list[str] = []
+        if region_method == FALLBACK_METHOD_FULL_AUDIO:
+            c_warnings.append(
+                "该分段源自未检测到高于 RMS 阈值区域后的完整音频兜底 ASR 策略，"
+                "请结合实际音量与识别结果复核。"
+            )
         if split_mode == "low_energy_split":
             c_warnings.append("该分段源自超长连续语音低能量谷底切分，边界存在上下文重叠。")
         elif split_mode == "forced_split":
@@ -424,6 +475,10 @@ def plan_chunks(
                 warnings=c_warnings,
             )
         )
+        effective_method = (
+            region_method
+            or f"rms_{config.rms_window_ms}ms_p95_{int(config.rms_p95_ratio * 100)}pct"
+        )
         for rs, re_ in g_regions:
             region_records.append(
                 SpeechRegion(
@@ -431,7 +486,7 @@ def plan_chunks(
                     start_time=format_fraction(sample_index_to_fraction(rs, sample_rate)),
                     end_time=format_fraction(sample_index_to_fraction(re_, sample_rate)),
                     coordinate_base="wav_relative",
-                    method=f"rms_{config.rms_window_ms}ms_p95_{int(config.rms_p95_ratio * 100)}pct",
+                    method=effective_method,
                     chunk_id=idx,
                 )
             )

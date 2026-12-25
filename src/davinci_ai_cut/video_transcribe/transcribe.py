@@ -47,6 +47,7 @@ from davinci_ai_cut.video_transcribe.models import (
     sample_index_to_fraction,
 )
 from davinci_ai_cut.video_transcribe.speech_regions import (
+    FALLBACK_METHOD_FULL_AUDIO,
     assign_tokens_with_ownership,
     detect_speech_regions,
     plan_chunks,
@@ -66,19 +67,24 @@ def _compute_usability(
     tm_reason: str | None,
     has_severe_asr_error: bool,
     asr_error_reasons: list[str],
+    *,
+    no_speech_region: bool = False,
+    no_speech_reason: str | None = None,
 ) -> UsabilityInfo:
     """
-    综合容器时间映射与 ASR 时间戳审计结论，生成 UsabilityInfo（约束 C04）。
+    综合容器时间映射、ASR 时间戳审计与语音区域兜底结论，生成 UsabilityInfo（约束 C04）。
 
     参数:
         - tm_mappable: 时间映射是否可靠。
         - tm_reason: 时间映射不可靠原因。
         - has_severe_asr_error: 是否存在影响自动剪辑的严重 ASR 时间戳异常。
         - asr_error_reasons: ASR 异常原因列表。
+        - no_speech_region: 是否因无可用语音区域且无有效兜底转录而不可直接自动剪辑。
+        - no_speech_reason: 无可用语音区域原因说明。
 
     功能:
-        - 明确区分四类状态：usable / unusable_time_mapping / unusable_asr_timestamps /
-          unusable_both。
+        - 明确区分五类状态：usable / unusable_time_mapping / unusable_asr_timestamps /
+          unusable_no_speech_region / unusable_both。
     """
     asr_ok = not has_severe_asr_error
     reasons: list[str] = []
@@ -86,22 +92,26 @@ def _compute_usability(
         reasons.append(f"时间映射不可用：{tm_reason or '未知原因'}")
     if not asr_ok:
         reasons.extend(asr_error_reasons)
+    if no_speech_region:
+        reasons.append(no_speech_reason or "未检测到有效语音区域，禁止直接自动剪辑。")
 
     status: UsabilityStatus
-    if tm_mappable and asr_ok:
-        status = "usable"
-    elif not tm_mappable and asr_ok:
-        status = "unusable_time_mapping"
-    elif tm_mappable and not asr_ok:
-        status = "unusable_asr_timestamps"
-    else:
+    if not tm_mappable and not asr_ok:
         status = "unusable_both"
+    elif not tm_mappable:
+        status = "unusable_time_mapping"
+    elif not asr_ok:
+        status = "unusable_asr_timestamps"
+    elif no_speech_region:
+        status = "unusable_no_speech_region"
+    else:
+        status = "usable"
 
     return UsabilityInfo(
         status=status,
         time_mapping_mappable=tm_mappable,
         asr_timestamps_usable=asr_ok,
-        usable_for_auto_cut=(tm_mappable and asr_ok),
+        usable_for_auto_cut=(tm_mappable and asr_ok and not no_speech_region),
         reasons=reasons,
     )
 
@@ -192,14 +202,16 @@ def transcribe_video(
     if tail_note:
         global_warnings.append(tail_note)
 
-    raw_regions, _rms_diag, region_warnings = detect_speech_regions(samples, sr, cfg)
+    raw_regions, rms_diag, region_warnings = detect_speech_regions(samples, sr, cfg)
     global_warnings.extend(region_warnings)
 
+    fallback_applied = bool(rms_diag.get("fallback_applied"))
     planned_chunks, speech_region_records, plan_warnings = plan_chunks(
         samples,
         sr,
         raw_regions,
         cfg,
+        region_method=FALLBACK_METHOD_FULL_AUDIO if fallback_applied else None,
     )
     global_warnings.extend(plan_warnings)
 
@@ -310,11 +322,29 @@ def transcribe_video(
         dropped_overlap = []
         boundary_conflicts = []
 
+    no_speech_region = False
+    no_speech_reason: str | None = None
+    if not planned_chunks:
+        no_speech_region = True
+        no_speech_reason = (
+            "未检测到可用语音区域且未生成兜底 ASR 区域（空音频或严格全零静音），"
+            "禁止直接作为可自动剪辑结果。"
+        )
+    elif fallback_applied and not combined_text.strip() and not top_tokens:
+        no_speech_region = True
+        no_speech_reason = (
+            "未检测到高于 RMS 阈值的语音区域，已执行完整音频兜底 ASR 推理但仍返回空转录；"
+            "为避免低音量漏检结果被静默误用，标记为不可直接自动剪辑。"
+        )
+        global_warnings.append(no_speech_reason)
+
     usability = _compute_usability(
         tm_mappable=time_mapping.mappable,
         tm_reason=time_mapping.reason,
         has_severe_asr_error=has_severe_asr_error,
         asr_error_reasons=asr_error_reasons,
+        no_speech_region=no_speech_region,
+        no_speech_reason=no_speech_reason,
     )
 
     config_snapshot = {k: v for k, v in asdict(cfg).items() if k != "model_dir"}
