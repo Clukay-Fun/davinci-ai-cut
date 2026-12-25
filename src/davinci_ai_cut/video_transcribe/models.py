@@ -628,6 +628,10 @@ class ChunkRecord:
         - infer_ms: 该分段推理耗时（毫秒）。
         - raw_tokens: 无损保留的原始 token 列表。
         - warnings: 该分段诊断与异常说明列表。
+        - region_methods: 该分段关联的区域规划来源标识列表（如正常 RMS / 全音频兜底 / 间隙补盲）。
+        - is_fallback: 是否源自全音频兜底或未覆盖间隙补盲分段。
+          注意：region_methods 与 is_fallback 仅表示分段来源标记，不是幻觉判定，
+          也不是逐采样点的确定语音分类；不得据此自动删除 token。
 
     功能:
         - 完整记录核心区域、填充输入区域、归属窗和原始推理结果。
@@ -676,6 +680,8 @@ class TokenRecord:
         - flags: 异常或诊断标记列表。
         - source_method: 归属来源分段的区域来源标识（如 rms / full_audio / gap fallback）。
         - is_fallback_source: 该 token 是否来自全音频兜底或未覆盖间隙补盲分段。
+          注意：两者仅表示分段/识别来源标记，不是幻觉判定，也不是逐采样点的确定语音分类；
+          严禁仅因 is_fallback_source=True 自动删除 token。
 
     功能:
         - 作为供后续 silence_report / fcpxml_builder / subtitle_align 使用的标准 token 结构。
@@ -787,14 +793,16 @@ def require_mappable_transcript(data: TranscriptResult | dict[str, Any]) -> None
 
 def require_usable_transcript(data: TranscriptResult | dict[str, Any]) -> None:
     """
-    综合校验转录结果是否可安全用于下游自动剪辑（映射可靠性 + ASR 时间戳可用性）。
+    综合校验转录结果是否可安全用于下游自动剪辑（映射 + ASR 时间戳 + 覆盖审计）。
 
     参数:
         - data: TranscriptResult 对象或其反序列化字典。
 
     功能:
-        - 分别检查 time_mapping.mappable 与 usability.asr_timestamps_usable。
-        - 任一不可用时抛出 TranscriptUnusableError，并明确列出对应风险类别。
+        - 分别检查 time_mapping.mappable、usability.asr_timestamps_usable、
+          coverage 完整性标记与 usability.usable_for_auto_cut。
+        - 旧版缺少 coverage 字段（或为 null / 结构错误 / 完整性标记不满足）的 JSON
+          仍可读取、展示和人工检查，但会被拒绝用于自动剪辑并提示重新执行转录。
     """
     payload = data.to_dict() if isinstance(data, TranscriptResult) else data
     tm = payload.get("time_mapping") or {}
@@ -802,13 +810,40 @@ def require_usable_transcript(data: TranscriptResult | dict[str, Any]) -> None:
     coverage = payload.get("coverage")
     tm_ok = tm.get("mappable") is True
     asr_ok = usability.get("asr_timestamps_usable") is True
-    # 若存在 coverage 字段（新版报告必带），必须验证非零输入覆盖与 ownership 审计均完整；
-    # 旧版 JSON 不含该字段时维持向后兼容。
-    cov_ok = (
-        True
-        if coverage is None
-        else (isinstance(coverage, dict) and coverage.get("nonzero_coverage_complete") is True)
-    )
+
+    cov_error: str | None = None
+    if coverage is None:
+        cov_error = (
+            "缺少覆盖安全审计字段 coverage（旧版 JSON 仍可读取、展示和人工检查，"
+            "但不可用于自动剪辑，请重新执行转录）"
+        )
+    elif not isinstance(coverage, dict):
+        cov_error = "音频覆盖审计字段 coverage 格式无效，请重新执行转录"
+    else:
+        uncov = coverage.get("uncovered_nonzero_sample_count")
+        mismatch = coverage.get("ownership_mismatch_nonzero_sample_count")
+        uncov_valid_zero = isinstance(uncov, int) and not isinstance(uncov, bool) and uncov == 0
+        mismatch_valid_zero = (
+            isinstance(mismatch, int) and not isinstance(mismatch, bool) and mismatch == 0
+        )
+        if not (
+            coverage.get("input_coverage_complete") is True
+            and coverage.get("ownership_coverage_complete") is True
+            and coverage.get("nonzero_coverage_complete") is True
+            and uncov_valid_zero
+            and mismatch_valid_zero
+        ):
+            cov_error = (
+                "音频覆盖审计未通过"
+                f"（input_coverage_complete={coverage.get('input_coverage_complete')}，"
+                f"ownership_coverage_complete={coverage.get('ownership_coverage_complete')}，"
+                f"nonzero_coverage_complete={coverage.get('nonzero_coverage_complete')}，"
+                f"uncovered_nonzero_sample_count={uncov}，"
+                f"ownership_mismatch_nonzero_sample_count={mismatch}），"
+                "请重新执行转录或排查覆盖异常"
+            )
+
+    cov_ok = cov_error is None
     if tm_ok and asr_ok and cov_ok and usability.get("usable_for_auto_cut") is True:
         return
 
@@ -822,16 +857,8 @@ def require_usable_transcript(data: TranscriptResult | dict[str, Any]) -> None:
         reasons = usability.get("reasons") or []
         detail = "；".join(str(r) for r in reasons) if reasons else "存在无效或异常 ASR 时间戳"
         problems.append(f"ASR 时间戳不可靠（{detail}）")
-    if not cov_ok:
-        if isinstance(coverage, dict):
-            uncov = coverage.get("uncovered_nonzero_sample_count")
-            mismatch = coverage.get("ownership_mismatch_nonzero_sample_count")
-            problems.append(
-                f"音频覆盖审计未通过（uncovered_nonzero_sample_count={uncov}，"
-                f"ownership_mismatch_nonzero_sample_count={mismatch}）"
-            )
-        else:
-            problems.append("音频覆盖审计字段格式无效")
+    if cov_error is not None:
+        problems.append(cov_error)
     if tm_ok and asr_ok and cov_ok and usability.get("usable_for_auto_cut") is not True:
         problems.append(f"综合状态标记不可用（status={usability.get('status')}）")
 

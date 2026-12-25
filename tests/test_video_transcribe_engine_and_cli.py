@@ -553,8 +553,8 @@ def test_t09_coverage_audit_failure_and_legacy_compat(
     assert payload["coverage"]["nonzero_coverage_complete"] is False
     assert payload["usability"]["status"] == "unusable_incomplete_coverage"
 
-    # 旧版 JSON（无 coverage 字段）向后兼容
-    legacy = {
+    # F01：旧版缺少 coverage、coverage=null、结构错误或标记不一致时，必须拒绝自动剪辑准入
+    base_legacy: dict[str, Any] = {
         "time_mapping": {"mappable": True},
         "usability": {
             "status": "usable",
@@ -563,7 +563,52 @@ def test_t09_coverage_audit_failure_and_legacy_compat(
             "usable_for_auto_cut": True,
         },
     }
-    require_usable_transcript(legacy)
+    with pytest.raises(TranscriptUnusableError, match="重新执行转录"):
+        require_usable_transcript(base_legacy)
+
+    with pytest.raises(TranscriptUnusableError, match="重新执行转录"):
+        require_usable_transcript({**base_legacy, "coverage": None})
+
+    with pytest.raises(TranscriptUnusableError, match="格式无效"):
+        require_usable_transcript({**base_legacy, "coverage": "invalid"})
+
+    # 即使 nonzero_coverage_complete=True，只要子标记或采样计数不闭合也必须拒绝
+    for bad_cov in (
+        {"nonzero_coverage_complete": True},
+        {
+            "input_coverage_complete": True,
+            "ownership_coverage_complete": False,
+            "nonzero_coverage_complete": True,
+            "uncovered_nonzero_sample_count": 0,
+            "ownership_mismatch_nonzero_sample_count": 0,
+        },
+        {
+            "input_coverage_complete": True,
+            "ownership_coverage_complete": True,
+            "nonzero_coverage_complete": True,
+            "uncovered_nonzero_sample_count": 1,
+            "ownership_mismatch_nonzero_sample_count": 0,
+        },
+        {
+            "input_coverage_complete": True,
+            "ownership_coverage_complete": True,
+            "nonzero_coverage_complete": True,
+            "uncovered_nonzero_sample_count": 0,
+            "ownership_mismatch_nonzero_sample_count": False,
+        },
+    ):
+        with pytest.raises(TranscriptUnusableError, match="音频覆盖审计未通过"):
+            require_usable_transcript({**base_legacy, "coverage": bad_cov})
+
+    # 完整合规 coverage 应正常通过
+    valid_cov = {
+        "input_coverage_complete": True,
+        "ownership_coverage_complete": True,
+        "nonzero_coverage_complete": True,
+        "uncovered_nonzero_sample_count": 0,
+        "ownership_mismatch_nonzero_sample_count": 0,
+    }
+    require_usable_transcript({**base_legacy, "coverage": valid_cov})
 
 
 def test_cli_exit_codes_pure_audio_and_no_probe_json(
