@@ -122,12 +122,18 @@ uv run python -m davinci_ai_cut.video_transcribe /path/to/video.mp4 \
 - **退出码语义**（已重写 `argparse.error` 消除冲突）：
   - `0`：正常完成且时间映射与 ASR 时间戳均可安全用于自动剪辑（不代表已通过阶段 2D 人工验收）。
   - `1`：参数解析、输入、模型、外部工具、推理或输出路径冲突错误。
-  - `2`：转录已完成并输出诊断 JSON，但时间映射不可靠或存在严重 ASR 时间戳异常，禁止直接用于自动剪辑。
+  - `2`：转录已完成并输出诊断 JSON，但时间映射不可靠、存在严重 ASR 时间戳异常、无可用语音区域或非零音频覆盖/ownership 审计未通过，禁止直接用于自动剪辑。
 - **数据契约**（`schema_version = "1.0"`，序列化强制 `allow_nan=False`）：
   - 所有规范化时间字段为精确分数秒字符串 `"分子/分母"`；ASR 浮点时间戳按微秒定标（`1/1000000` 秒）量化转换并同时保留原始浮点值（非有限值序列化为字符串），不宣称无舍入误差或提升模型原生 `60ms` 分辨率。
-  - `usability` 严格区分容器时间映射失败（`time_mapping_mappable`）与 ASR 时间戳异常（`asr_timestamps_usable`）；下游校验可调用 `require_mappable_transcript` 与 `require_usable_transcript`。
+  - `usability` 严格区分 `time_mapping_mappable`、`asr_timestamps_usable`、`unusable_no_speech_region` 与 `unusable_incomplete_coverage`；`usable_for_auto_cut=true` **仅表示满足当前技术准入条件**，不保证 ASR 文本准确或无底噪幻觉。下游校验可调用 `require_mappable_transcript` 与 `require_usable_transcript`。
+  - 顶层 `coverage` 提供基于整数采样半开区间的输入覆盖与 ownership 一致性审计摘要（含 `uncovered_nonzero_sample_count`、`ownership_mismatch_nonzero_sample_count`、`gap_fallback_chunk_count`、`fallback_token_count` 与轻量 `rms_diagnostics`）；`ChunkRecord` 暴露 `region_methods` / `is_fallback`，`TokenRecord` 暴露 `source_method` / `is_fallback_source`，下游无需解析中文 `warning`。
   - 不可映射时仍保留有效 `wav_relative_time`，所有 `video_relative_time` 与 `video_offset` 为 `null`。
-  - 分段采用 `chunk_max_ms=20000`（核心目标）、`chunk_pad_ms=300`、`hard_input_max_ms=22000`（含填充实际硬上限）；RMS 计算保留末尾不足 `20ms` 的不完整窗口（按实际样本数计算）；未检测到 RMS 区域时若音频含非零信号则生成完整音频兜底 ASR 区域并保留 `warning`（仍为空转录时标为 `unusable_no_speech_region`），严格全零静音亦标为 `unusable_no_speech_region` 禁止静默自动剪辑；超长连续语音优先低能量谷底切分，否则受控强制切分且零样本丢失；顶层按相邻核心中点左闭右开归属窗整合，绝不按文本相同执行全局去重，不承诺完全消除所有偏移导致的边界重复或遗漏。
+  - 分段采用 `chunk_max_ms=20000`（核心目标）、`chunk_pad_ms=300`、`hard_input_max_ms=22000`（含填充实际硬上限）；RMS 计算保留末尾不足 `20ms` 的不完整窗口（按实际样本数计算）；未检测到 RMS 区域时若音频含非零信号则生成完整音频兜底 ASR 区域（`full_audio_fallback_no_rms_region`，仍为空转录时标为 `unusable_no_speech_region`），严格全零静音亦标为 `unusable_no_speech_region`；在存在正常 RMS 分段时仍执行整数采样半开区间覆盖审计，任何未被正常 `chunk` 实际输入覆盖的非零间隙（含首段前、相邻段间、末段后及不足 `20ms` 尾段）均统一排序纳入补盲规划（`uncovered_nonzero_gap_fallback`），并强制校验 `ownership` 与各自 `chunk` 实际输入一致性。超长连续语音优先低能量谷底切分，否则受控强制切分且零样本丢失；顶层按相邻核心中点左闭右开归属窗整合，绝不按文本相同执行全局去重，不承诺完全消除所有偏移导致的边界重复或遗漏。
+  - **下游约束（供后续 `silence_report`、`fcpxml_builder`、`subtitle_align` 遵循）**：
+    - RMS 检出区域只是声学候选，不等于确定的真实语音边界；
+    - 全音频兜底区域与补盲区域是不确定音频区域，**不得整体作为确定语音保护区间（禁止裁切区间）**；
+    - ASR 输入覆盖完整不等于识别完整，无 token 也不等于没有真实语音；
+    - 后续超过 `300ms`（严格区分 `> 300ms` 与 `== 300ms`）停顿及换气裁切必须结合声学信息、ASR 时间点及语音边缘保护。
   - **编辑列表（`elst`）支持边界与时间基准原则**：针对 `.mp4`/`.mov` 等 ISO BMFF 容器，使用标准库只读解析 `moov/mvhd`、`tkhd`、`hdlr`、`mdhd` 与 `elst`（替代仅靠 `ffprobe -v trace`，因 trace 不输出播放速率且会转换 `duration` 单位）。通过 `ffprobe stream.id == tkhd.track_id` 且 `handler == "soun"` 确认轨道归属；所有时间均用 `Fraction` 按各自时间基准（`segment_duration` 用 `movie_timescale`，`media_time` 用 `media_timescale`，`Skip Samples` 用 `sample_rate`，包 `pts` 用 `time_base`）统一换算为秒后闭合核验，不重复叠加空编辑段或 priming。
     - **允许线性映射**：无 `elst`；单段正常 `1.0` 速率有效 `elst`；以及严格验证闭合的简单双段 `elst`（第 0 段 `media_time=-1` 前导空编辑段与 `audio_start_time` 一致 + 第 1 段单一连续正常 `1.0` 速率有效媒体段，与 `Skip Samples`/首包 PTS/解码 WAV 时长闭合一致）。
     - **保守拒映（退出码 `2`）**：两个有效媒体段、中途或尾部空编辑段、3 段及以上复杂编辑列表、非 `1.0` 播放速率、轨道归属不明确、解析失败或截断、时间基准缺失、priming 不闭合、解码 WAV 时长与有效媒体段明显不一致。**不宣称支持所有 iPhone、MOV 或 MP4 编辑列表。**

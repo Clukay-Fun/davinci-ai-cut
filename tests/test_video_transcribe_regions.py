@@ -18,10 +18,15 @@ from davinci_ai_cut.common.errors import InputMediaError
 from davinci_ai_cut.video_transcribe.models import ChunkTokenRaw, TranscribeConfig
 from davinci_ai_cut.video_transcribe.speech_regions import (
     FALLBACK_METHOD_FULL_AUDIO,
+    FALLBACK_METHOD_UNCOVERED_GAP,
+    PlannedChunk,
+    _compute_balanced_ownership_boundaries,
     assign_tokens_with_ownership,
+    audit_coverage_and_ownership,
     compute_rms_windows,
     detect_speech_regions,
     plan_chunks,
+    plan_chunks_with_gap_fallback,
 )
 
 # region 辅助函数
@@ -211,6 +216,299 @@ def test_detect_speech_regions_low_volume_fallback_contract() -> None:
     assert all(r.method == FALLBACK_METHOD_FULL_AUDIO for r in l_recs)
     hard_limit_samples = int(cfg.hard_input_max_ms * sr / 1000)
     assert all((c.input_end_sample - c.input_start_sample) <= hard_limit_samples for c in l_chunks)
+
+
+# endregion
+
+# region C01/C02/C03 覆盖审计、补盲统一规划与 ownership 回归测试（T01-T05, T08, T10）
+
+
+def test_t01_mix2_low_volume_gap_fallback_and_ordering() -> None:
+    """
+    T01：MIX2 LOW 最小复现（正常 18.5s + 1s 静音 + 低音量 6.65s + 1s 静音 + 正常 4.4s）。
+    验证未覆盖低音量目标区间被统一排序纳入补盲 chunk，且覆盖率 100%、零错配。
+    """
+    sr = 16_000
+    cfg = TranscribeConfig()
+    low_amp = 0.0028 * math.sqrt(2.0)
+    audio = _make_audio(
+        31.55,
+        [
+            (0.0, 18.5, 0.25),
+            (19.5, 26.15, low_amp),
+            (27.15, 31.55, 0.25),
+        ],
+        sr=sr,
+    )
+    regs, diag, _rw = detect_speech_regions(audio, sr, cfg)
+    assert diag["fallback_applied"] is False
+    # 正常 RMS 检测完全漏掉中间低音量区间 [19.5, 26.15]
+    b0, b1 = int(round(19.5 * sr)), int(round(26.15 * sr))
+    assert all(re_ <= b0 or rs >= b1 for rs, re_ in regs)
+
+    chunks, sr_recs, p_warns = plan_chunks_with_gap_fallback(
+        audio, sr, regs, cfg, full_audio_fallback_applied=False
+    )
+    assert len(chunks) == 3
+    assert [c.chunk_id for c in chunks] == [0, 1, 2]
+    assert chunks[0].is_fallback is False
+    assert chunks[1].is_fallback is True
+    assert chunks[1].region_methods == (FALLBACK_METHOD_UNCOVERED_GAP,)
+    assert chunks[2].is_fallback is False
+    assert chunks[1].input_start_sample <= b0 and b1 <= chunks[1].input_end_sample
+    assert any(FALLBACK_METHOD_UNCOVERED_GAP in w for w in p_warns)
+    assert any(r.chunk_id == 1 and r.method == FALLBACK_METHOD_UNCOVERED_GAP for r in sr_recs)
+
+    cov, cov_warns = audit_coverage_and_ownership(
+        audio,
+        sr,
+        chunks,
+        hard_input_max_ms=cfg.hard_input_max_ms,
+        rms_diagnostics=diag,
+        full_audio_fallback_used=False,
+    )
+    assert cov_warns == []
+    assert cov.uncovered_nonzero_sample_count == 0
+    assert cov.ownership_mismatch_nonzero_sample_count == 0
+    assert cov.nonzero_coverage_complete is True
+    assert cov.gap_fallback_chunk_count == 1
+    assert cov.gap_fallback_input_sample_count == (
+        chunks[1].input_end_sample - chunks[1].input_start_sample
+    )
+
+
+def test_t02_mix1_low_already_covered_no_duplicate_fallback() -> None:
+    """
+    T02：MIX1 LOW（正常 7.6s + 1s 静音 + 低音量 6.65s + 1s 静音 + 正常 4.4s）。
+    验证已被正常 chunk 输入覆盖的低音量区间不会重复创建补盲分段。
+    """
+    sr = 16_000
+    cfg = TranscribeConfig()
+    low_amp = 0.0028 * math.sqrt(2.0)
+    audio = _make_audio(
+        19.65,
+        [
+            (0.0, 7.6, 0.25),
+            (8.6, 15.25, low_amp),
+            (16.25, 19.65, 0.25),
+        ],
+        sr=sr,
+    )
+    regs, diag, _rw = detect_speech_regions(audio, sr, cfg)
+    chunks, _sr_recs, _pw = plan_chunks_with_gap_fallback(
+        audio, sr, regs, cfg, full_audio_fallback_applied=False
+    )
+    cov, _cw = audit_coverage_and_ownership(
+        audio,
+        sr,
+        chunks,
+        hard_input_max_ms=cfg.hard_input_max_ms,
+        rms_diagnostics=diag,
+        full_audio_fallback_used=False,
+    )
+    assert cov.gap_fallback_chunk_count == 0
+    assert all(not c.is_fallback for c in chunks)
+    assert cov.uncovered_nonzero_sample_count == 0
+    assert cov.ownership_mismatch_nonzero_sample_count == 0
+    assert cov.nonzero_coverage_complete is True
+
+
+def test_t03_t04_low_volume_before_and_after_normal_including_short_tail() -> None:
+    """
+    T03 & T04：正常口播前存在低音量非零音频，正常口播后存在不足 20ms 的低音量非零尾部。
+    验证首尾两端均被补盲并统一排序，且零采样遗漏。
+    """
+    sr = 16_000
+    cfg = TranscribeConfig()
+    low_amp = 0.002 * math.sqrt(2.0)
+    # [0.0, 0.8] 前导低音量 + [1.8, 2.8] 正常 + [3.8, 3.815] 尾部 15ms 低音量
+    audio = _make_audio(
+        3.815,
+        [(0.0, 0.8, low_amp), (1.8, 2.8, 0.3), (3.8, 3.815, low_amp)],
+        sr=sr,
+    )
+    regs, diag, _rw = detect_speech_regions(audio, sr, cfg)
+    chunks, sr_recs, _pw = plan_chunks_with_gap_fallback(
+        audio, sr, regs, cfg, full_audio_fallback_applied=False
+    )
+    assert len(chunks) == 3
+    assert [c.chunk_id for c in chunks] == [0, 1, 2]
+    assert chunks[0].region_methods == (FALLBACK_METHOD_UNCOVERED_GAP,)
+    assert chunks[1].is_fallback is False
+    assert chunks[2].region_methods == (FALLBACK_METHOD_UNCOVERED_GAP,)
+    assert chunks[2].input_end_sample == len(audio)
+    assert len(sr_recs) == 3
+    cov, _cw = audit_coverage_and_ownership(
+        audio,
+        sr,
+        chunks,
+        hard_input_max_ms=cfg.hard_input_max_ms,
+        rms_diagnostics=diag,
+        full_audio_fallback_used=False,
+    )
+    assert cov.gap_fallback_chunk_count == 2
+    assert cov.uncovered_nonzero_sample_count == 0
+    assert cov.ownership_mismatch_nonzero_sample_count == 0
+    assert cov.nonzero_coverage_complete is True
+
+
+def test_t05_oversized_uncovered_nonzero_gap_over_22s() -> None:
+    """
+    T05：超过 22 秒的连续未覆盖非零低音量间隙必须按 hard_input_max_ms 安全拆分且零遗漏。
+    """
+    sr = 16_000
+    cfg = TranscribeConfig()
+    low_amp = 0.002 * math.sqrt(2.0)
+    audio = _make_audio(
+        29.0,
+        [(0.0, 1.0, 0.3), (2.0, 27.0, low_amp), (28.0, 29.0, 0.3)],
+        sr=sr,
+    )
+    regs, diag, _rw = detect_speech_regions(audio, sr, cfg)
+    chunks, _sr_recs, _pw = plan_chunks_with_gap_fallback(
+        audio, sr, regs, cfg, full_audio_fallback_applied=False
+    )
+    hard_limit_samples = round(cfg.hard_input_max_ms * sr / 1000.0)
+    assert all(
+        0 < (c.input_end_sample - c.input_start_sample) <= hard_limit_samples for c in chunks
+    )
+    gap_chunks = [c for c in chunks if c.is_fallback]
+    assert len(gap_chunks) >= 2
+    cov, _cw = audit_coverage_and_ownership(
+        audio,
+        sr,
+        chunks,
+        hard_input_max_ms=cfg.hard_input_max_ms,
+        rms_diagnostics=diag,
+        full_audio_fallback_used=False,
+    )
+    assert cov.uncovered_nonzero_sample_count == 0
+    assert cov.ownership_mismatch_nonzero_sample_count == 0
+    assert cov.nonzero_coverage_complete is True
+
+
+def test_t08_normal_and_gap_fallback_boundary_ownership_and_repetition() -> None:
+    """
+    T08：验证正常 chunk 与补盲 chunk 相邻时有序重排、ownership 闭合、引用完整、
+    token 携带结构化来源字段，且真实重复口播不被误删。
+    """
+    sr = 16_000
+    # 设 chunk_max_ms=1500 确保两段正常音频不合并，中间低音量段独立形成补盲 chunk 1
+    cfg = TranscribeConfig(chunk_max_ms=1500, chunk_pad_ms=200, hard_input_max_ms=2500)
+    low_amp = 0.002 * math.sqrt(2.0)
+    audio = _make_audio(
+        5.0,
+        [(0.0, 1.0, 0.3), (2.0, 3.0, low_amp), (4.0, 5.0, 0.3)],
+        sr=sr,
+    )
+    regs, _diag, _rw = detect_speech_regions(audio, sr, cfg)
+    chunks, sr_recs, _pw = plan_chunks_with_gap_fallback(
+        audio, sr, regs, cfg, full_audio_fallback_applied=False
+    )
+    assert len(chunks) == 3
+    assert [r.chunk_id for r in sr_recs] == [0, 1, 2]
+
+    raw_lists = [
+        [_make_raw_token(0, "好", Fraction(1, 2)), _make_raw_token(1, "好", Fraction(3, 5))],
+        [_make_raw_token(0, "低", Fraction(5, 2))],
+        [_make_raw_token(0, "收", Fraction(9, 2))],
+    ]
+    _updated, top, text, _dropped, _conflicts, _warns = assign_tokens_with_ownership(
+        chunks,
+        raw_lists,
+        sr,
+        video_offset=Fraction(0, 1),
+        conflict_window_ms=120,
+    )
+    assert text == "好好低收"
+    assert [t.chunk_id for t in top] == [0, 0, 1, 2]
+    assert top[0].is_fallback_source is False
+    assert top[2].is_fallback_source is True
+    assert top[2].source_method == FALLBACK_METHOD_UNCOVERED_GAP
+    assert top[3].is_fallback_source is False
+
+
+def test_t10_padding_ownership_mismatch_detected_and_balanced() -> None:
+    """
+    T10：padding 与 ownership 不一致的反例。
+    采样 1400 仅被 prev 的 padding 覆盖，未被 next 覆盖；纯核心中点 1300 会将 1400 归给 next，
+    导致审计捕获 ownership_mismatch > 0；经边界夹紧修正后 1400 被 prev 保留而不静默丢弃。
+    """
+    sr = 1000
+    buf = array.array("f", [0.0] * 2000)
+    buf[1400] = 0.25  # 仅在 prev padding [1000, 1500) 内非零
+
+    bad_prev = PlannedChunk(
+        chunk_id=0,
+        core_start_sample=0,
+        core_end_sample=1000,
+        input_start_sample=0,
+        input_end_sample=1500,
+        ownership_start_sample=0,
+        ownership_end_sample=1300,  # 错配：未覆盖 1400
+        ownership_right_inclusive=False,
+        split_mode="natural",
+        regions=[(0, 1000)],
+        warnings=[],
+        region_methods=("rms_20ms_p95_10pct",),
+    )
+    bad_next = PlannedChunk(
+        chunk_id=1,
+        core_start_sample=1600,
+        core_end_sample=2000,
+        input_start_sample=1550,
+        input_end_sample=2000,
+        ownership_start_sample=1300,  # 错配：不含 1400 实际输入
+        ownership_end_sample=2000,
+        ownership_right_inclusive=True,
+        split_mode="natural",
+        regions=[(1600, 2000)],
+        warnings=[],
+        region_methods=("rms_20ms_p95_10pct",),
+    )
+    bad_cov, bad_warns = audit_coverage_and_ownership(
+        buf,
+        sr,
+        [bad_prev, bad_next],
+        hard_input_max_ms=5000,
+        rms_diagnostics={},
+        full_audio_fallback_used=False,
+    )
+    assert bad_cov.input_coverage_complete is True  # 输入并集看似完整
+    assert bad_cov.uncovered_nonzero_sample_count == 0
+    assert bad_cov.ownership_mismatch_nonzero_sample_count == 1
+    assert bad_cov.ownership_coverage_complete is False
+    assert bad_cov.nonzero_coverage_complete is False
+    assert any("ownership 一致性审计失败" in w for w in bad_warns)
+
+    # 使用均衡夹紧边界修正后，1400 应归属 prev 且零错配、token 不丢弃
+    (balanced_b,) = _compute_balanced_ownership_boundaries(
+        [(0, 1000, 0, 1500), (1600, 2000, 1550, 2000)]
+    )
+    assert 1500 <= balanced_b <= 1550
+    good_prev = PlannedChunk(**{**bad_prev.__dict__, "ownership_end_sample": balanced_b})
+    good_next = PlannedChunk(**{**bad_next.__dict__, "ownership_start_sample": balanced_b})
+    good_cov, _gw = audit_coverage_and_ownership(
+        buf,
+        sr,
+        [good_prev, good_next],
+        hard_input_max_ms=5000,
+        rms_diagnostics={},
+        full_audio_fallback_used=False,
+    )
+    assert good_cov.ownership_mismatch_nonzero_sample_count == 0
+    assert good_cov.nonzero_coverage_complete is True
+
+    _u, top, text, dropped, _c, _w = assign_tokens_with_ownership(
+        [good_prev, good_next],
+        [[_make_raw_token(0, "补", Fraction(1400, 1000))], []],
+        sr,
+        video_offset=Fraction(0, 1),
+        conflict_window_ms=120,
+    )
+    assert text == "补"
+    assert dropped == []
+    assert len(top) == 1 and top[0].chunk_id == 0
 
 
 def test_long_continuous_speech_48s_forced_and_low_energy_splits_c01() -> None:

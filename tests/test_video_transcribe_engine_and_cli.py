@@ -32,13 +32,17 @@ from davinci_ai_cut.video_transcribe import (
     transcribe_video,
 )
 from davinci_ai_cut.video_transcribe import __main__ as transcribe_cli
+from davinci_ai_cut.video_transcribe import transcribe as transcribe_mod
 from davinci_ai_cut.video_transcribe.engine import (
     RawRecognitionResult,
     SenseVoiceEngine,
     audit_chunk_result,
     resolve_and_validate_model_dir,
 )
-from davinci_ai_cut.video_transcribe.speech_regions import FALLBACK_METHOD_FULL_AUDIO
+from davinci_ai_cut.video_transcribe.speech_regions import (
+    FALLBACK_METHOD_FULL_AUDIO,
+    PlannedChunk,
+)
 
 # region Fake Recognizer 与辅助工具
 
@@ -418,6 +422,148 @@ def test_transcribe_video_low_volume_and_tail_audio_safety_contract(tmp_path: Pa
     assert len(tail_res.chunks) == 1
     assert Fraction(tail_res.speech_regions[0].start_time) == Fraction(1, 2)
     assert Fraction(tail_res.speech_regions[0].end_time) <= Fraction(tail_res.audio.duration)
+
+
+def test_t06_t07_silence_and_weak_noise_coverage_contract(tmp_path: Path) -> None:
+    """
+    T06（全零静音）与 T07（微弱非零底噪）端到端契约验证：
+      - T06：不加载模型、不创建补盲分段、coverage.nonzero_coverage_complete=True、
+        usability.status=unusable_no_speech_region、usable_for_auto_cut=False。
+      - T07：触发全音频兜底且保留原始幻觉 token 时，token 与 coverage 结构化标识来源可机读。
+    """
+    mdir = _make_fake_model_dir(tmp_path)
+    cfg = TranscribeConfig(model_dir=str(mdir))
+
+    # T06：全零静音
+    silent = tmp_path / "t06_silent.mkv"
+    _gen_exact_expr_video(silent, duration=0.8, expr="0")
+    s_res = transcribe_video(
+        silent,
+        config=cfg,
+        recognizer_factory=lambda _p, _c: (_ for _ in ()).throw(AssertionError("不应加载")),
+    )
+    assert s_res.engine.model_loaded is False
+    assert s_res.coverage is not None
+    assert s_res.coverage.nonzero_sample_count == 0
+    assert s_res.coverage.gap_fallback_chunk_count == 0
+    assert s_res.coverage.nonzero_coverage_complete is True
+    assert s_res.usability.status == "unusable_no_speech_region"
+    assert s_res.usability.usable_for_auto_cut is False
+
+    # T07：微弱非零底噪（RMS ≈ 0.001）模拟产生 1 个单字幻觉 token
+    noise = tmp_path / "t07_noise.mkv"
+    amp = 0.001 * math.sqrt(2.0)
+    _gen_exact_expr_video(noise, duration=0.8, expr=f"{amp}*sin(2*PI*440*t)")
+    n_res = transcribe_video(
+        noise,
+        config=cfg,
+        recognizer_factory=lambda _p, _c: _FakeRecognizer([_FakeResult("呃", ["呃"], [0.18], [])]),
+    )
+    assert n_res.text == "呃"
+    assert n_res.chunks[0].is_fallback is True
+    assert n_res.chunks[0].region_methods == [FALLBACK_METHOD_FULL_AUDIO]
+    assert n_res.tokens[0].is_fallback_source is True
+    assert n_res.tokens[0].source_method == FALLBACK_METHOD_FULL_AUDIO
+    assert n_res.coverage is not None
+    assert n_res.coverage.full_audio_fallback_used is True
+    assert n_res.coverage.fallback_token_count == 1
+    assert n_res.coverage.has_fallback_source_tokens is True
+    assert n_res.coverage.rms_diagnostics["rms_max"] > 0.0
+    assert n_res.coverage.nonzero_coverage_complete is True
+
+
+def test_t09_coverage_audit_failure_and_legacy_compat(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    T09：注入遗漏非零采样的异常规划结果，验证：
+      - unusable_incomplete_coverage、usable_for_auto_cut=False；
+      - require_usable_transcript 抛出 TranscriptUnusableError；
+      - CLI 写出诊断 JSON 并返回退出码 2。
+    同时验证不含 coverage 的旧版 JSON 仍向后兼容通过 require_usable_transcript。
+    """
+    mdir = _make_fake_model_dir(tmp_path)
+    video = tmp_path / "t09_gap.mkv"
+    _gen_tone_video(video, duration=1.0, freq=440, amp=0.3)
+
+    def _broken_planner(
+        _samples: Any,
+        _sr: int,
+        _regs: Any,
+        _cfg: TranscribeConfig,
+        *,
+        full_audio_fallback_applied: bool = False,
+    ) -> tuple[list[PlannedChunk], list[Any], list[str]]:
+        del full_audio_fallback_applied
+        # 故意只覆盖前半段 [0, 8000)，漏掉后半段 [8000, 16000) 的非零采样
+        return (
+            [
+                PlannedChunk(
+                    chunk_id=0,
+                    core_start_sample=0,
+                    core_end_sample=8000,
+                    input_start_sample=0,
+                    input_end_sample=8000,
+                    ownership_start_sample=0,
+                    ownership_end_sample=16000,
+                    ownership_right_inclusive=True,
+                    split_mode="natural",
+                    regions=[(0, 8000)],
+                    warnings=[],
+                    region_methods=("rms_20ms_p95_10pct",),
+                )
+            ],
+            [],
+            [],
+        )
+
+    monkeypatch.setattr(transcribe_mod, "plan_chunks_with_gap_fallback", _broken_planner)
+
+    res = transcribe_video(
+        video,
+        config=TranscribeConfig(model_dir=str(mdir)),
+        recognizer_factory=lambda _p, _c: _FakeRecognizer([_FakeResult("你", ["你"], [0.1], [])]),
+    )
+    assert res.coverage is not None
+    assert res.coverage.uncovered_nonzero_sample_count > 0
+    assert res.coverage.ownership_mismatch_nonzero_sample_count > 0
+    assert res.coverage.nonzero_coverage_complete is False
+    assert res.usability.status == "unusable_incomplete_coverage"
+    assert res.usability.usable_for_auto_cut is False
+    with pytest.raises(TranscriptUnusableError, match="音频覆盖审计未通过"):
+        require_usable_transcript(res)
+
+    out_json = tmp_path / "t09_diag.json"
+    orig_tv = transcribe_video
+    monkeypatch.setattr(
+        transcribe_cli,
+        "transcribe_video",
+        lambda p, config=None: orig_tv(
+            p,
+            config=config,
+            recognizer_factory=lambda _p, _c: _FakeRecognizer(
+                [_FakeResult("你", ["你"], [0.1], [])]
+            ),
+        ),
+    )
+    code = cli_main(["transcribe", str(video), "--model-dir", str(mdir), "--output", str(out_json)])
+    assert code == 2
+    payload = json.loads(out_json.read_text(encoding="utf-8"))
+    assert payload["coverage"]["nonzero_coverage_complete"] is False
+    assert payload["usability"]["status"] == "unusable_incomplete_coverage"
+
+    # 旧版 JSON（无 coverage 字段）向后兼容
+    legacy = {
+        "time_mapping": {"mappable": True},
+        "usability": {
+            "status": "usable",
+            "time_mapping_mappable": True,
+            "asr_timestamps_usable": True,
+            "usable_for_auto_cut": True,
+        },
+    }
+    require_usable_transcript(legacy)
 
 
 def test_cli_exit_codes_pure_audio_and_no_probe_json(

@@ -41,6 +41,7 @@ UsabilityStatus = Literal[
     "unusable_time_mapping",
     "unusable_asr_timestamps",
     "unusable_no_speech_region",
+    "unusable_incomplete_coverage",
     "unusable_both",
 ]
 
@@ -468,18 +469,21 @@ class TimeMapping:
 @dataclass(frozen=True)
 class UsabilityInfo:
     """
-    转录结果对自动剪辑工作流的综合可用性状态。
+    转录结果对自动剪辑工作流的技术准入可用性状态。
 
     参数:
         - status: 综合状态枚举（usable / unusable_time_mapping / unusable_asr_timestamps /
-          unusable_both）。
+          unusable_no_speech_region / unusable_incomplete_coverage / unusable_both）。
         - time_mapping_mappable: 容器与流级时间映射是否可靠。
         - asr_timestamps_usable: ASR 原生 token 时间戳是否可用于自动剪辑。
-        - usable_for_auto_cut: 仅当两者均为 True 时为 True。
+        - usable_for_auto_cut: 仅当时间映射可靠、ASR 时间戳有效、存在可用语音区域
+          （或非空兜底转录）且非零音频输入/ownership 覆盖审计完整时为 True。
+          注意：True 仅表示满足当前技术准入条件，不保证 ASR 识别文本准确，
+          也不保证所有 token 都是真实语音。
         - reasons: 不可用原因明细列表。
 
     功能:
-        - 严格区分容器时间映射失败与 ASR 时间戳异常两类风险（约束 C04）。
+        - 严格区分容器时间映射失败、ASR 时间戳异常、无可用语音区域与覆盖审计失败（约束 C03/C04）。
     """
 
     status: UsabilityStatus
@@ -487,6 +491,56 @@ class UsabilityInfo:
     asr_timestamps_usable: bool
     usable_for_auto_cut: bool
     reasons: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class CoverageInfo:
+    """
+    基于整数采样半开区间的实际 ASR 输入覆盖与 token ownership 一致性审计摘要。
+
+    参数:
+        - total_sample_count: 提取 WAV 音频总采样数。
+        - nonzero_sample_count: 音频中非零 PCM 采样总数（允许 -0.0 计作 0）。
+        - covered_input_sample_count: 所有 chunk 实际输入区间并集覆盖的采样数。
+        - uncovered_nonzero_sample_count: 未被任何 chunk 实际输入覆盖的非零采样数。
+        - ownership_mismatch_nonzero_sample_count: 位于某 chunk ownership 窗内、
+          但未进入该 chunk 自身实际输入区间的非零采样数。
+        - input_coverage_complete: uncovered_nonzero_sample_count == 0。
+        - ownership_coverage_complete: ownership_mismatch_nonzero_sample_count == 0
+          且 ownership 规划无空洞、无重叠、边界合法。
+        - nonzero_coverage_complete: 输入覆盖完整且 ownership 一致性完整。
+        - full_audio_fallback_used: 是否触发整段无 RMS 区域全音频兜底。
+        - gap_fallback_chunk_count: 未覆盖非零间隙补盲分段数量。
+        - gap_fallback_input_sample_count: 所有补盲 chunk 实际输入区间并集采样数。
+        - gap_fallback_input_duration: 补盲实际输入并集时长（精确分数秒）。
+        - fallback_token_count: 归属自兜底或补盲分段的顶层 token 数量。
+        - has_fallback_source_tokens: 是否存在兜底或补盲来源 token。
+        - uncovered_nonzero_ranges_preview: 未覆盖非零区间采样预览（正常为空）。
+        - ownership_mismatch_ranges_preview: ownership 与输入不一致非零区间预览（正常为空）。
+        - rms_diagnostics: 轻量 RMS 检测诊断摘要（不序列化逐窗序列）。
+
+    功能:
+        - 为下游模块提供无需解析中文 warning 的机读覆盖与补盲来源依据。
+        - 补盲区域仅表示不确定音频，不得整体作为确定语音保护区间。
+    """
+
+    total_sample_count: int
+    nonzero_sample_count: int
+    covered_input_sample_count: int
+    uncovered_nonzero_sample_count: int
+    ownership_mismatch_nonzero_sample_count: int
+    input_coverage_complete: bool
+    ownership_coverage_complete: bool
+    nonzero_coverage_complete: bool
+    full_audio_fallback_used: bool
+    gap_fallback_chunk_count: int
+    gap_fallback_input_sample_count: int
+    gap_fallback_input_duration: str
+    fallback_token_count: int
+    has_fallback_source_tokens: bool
+    uncovered_nonzero_ranges_preview: list[dict[str, Any]] = field(default_factory=list)
+    ownership_mismatch_ranges_preview: list[dict[str, Any]] = field(default_factory=list)
+    rms_diagnostics: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -598,6 +652,8 @@ class ChunkRecord:
     infer_ms: float
     raw_tokens: list[ChunkTokenRaw] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    region_methods: list[str] = field(default_factory=list)
+    is_fallback: bool = False
 
 
 @dataclass(frozen=True)
@@ -618,6 +674,8 @@ class TokenRecord:
         - is_multi_char: 是否多字符 token（绝不伪造逐字插值时间）。
         - is_empty: 是否为空 token。
         - flags: 异常或诊断标记列表。
+        - source_method: 归属来源分段的区域来源标识（如 rms / full_audio / gap fallback）。
+        - is_fallback_source: 该 token 是否来自全音频兜底或未覆盖间隙补盲分段。
 
     功能:
         - 作为供后续 silence_report / fcpxml_builder / subtitle_align 使用的标准 token 结构。
@@ -635,6 +693,8 @@ class TokenRecord:
     is_multi_char: bool
     is_empty: bool
     flags: list[str] = field(default_factory=list)
+    source_method: str | None = None
+    is_fallback_source: bool = False
 
 
 @dataclass(frozen=True)
@@ -676,6 +736,7 @@ class TranscriptResult:
     dropped_overlap_tokens: list[dict[str, Any]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     config_snapshot: dict[str, Any] = field(default_factory=dict)
+    coverage: CoverageInfo | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """
@@ -738,9 +799,17 @@ def require_usable_transcript(data: TranscriptResult | dict[str, Any]) -> None:
     payload = data.to_dict() if isinstance(data, TranscriptResult) else data
     tm = payload.get("time_mapping") or {}
     usability = payload.get("usability") or {}
+    coverage = payload.get("coverage")
     tm_ok = tm.get("mappable") is True
     asr_ok = usability.get("asr_timestamps_usable") is True
-    if tm_ok and asr_ok and usability.get("usable_for_auto_cut") is True:
+    # 若存在 coverage 字段（新版报告必带），必须验证非零输入覆盖与 ownership 审计均完整；
+    # 旧版 JSON 不含该字段时维持向后兼容。
+    cov_ok = (
+        True
+        if coverage is None
+        else (isinstance(coverage, dict) and coverage.get("nonzero_coverage_complete") is True)
+    )
+    if tm_ok and asr_ok and cov_ok and usability.get("usable_for_auto_cut") is True:
         return
 
     problems: list[str] = []
@@ -753,7 +822,17 @@ def require_usable_transcript(data: TranscriptResult | dict[str, Any]) -> None:
         reasons = usability.get("reasons") or []
         detail = "；".join(str(r) for r in reasons) if reasons else "存在无效或异常 ASR 时间戳"
         problems.append(f"ASR 时间戳不可靠（{detail}）")
-    if tm_ok and asr_ok and usability.get("usable_for_auto_cut") is not True:
+    if not cov_ok:
+        if isinstance(coverage, dict):
+            uncov = coverage.get("uncovered_nonzero_sample_count")
+            mismatch = coverage.get("ownership_mismatch_nonzero_sample_count")
+            problems.append(
+                f"音频覆盖审计未通过（uncovered_nonzero_sample_count={uncov}，"
+                f"ownership_mismatch_nonzero_sample_count={mismatch}）"
+            )
+        else:
+            problems.append("音频覆盖审计字段格式无效")
+    if tm_ok and asr_ok and cov_ok and usability.get("usable_for_auto_cut") is not True:
         problems.append(f"综合状态标记不可用（status={usability.get('status')}）")
 
     raise TranscriptUnusableError("转录结果不可安全用于自动剪辑：" + "；".join(problems))

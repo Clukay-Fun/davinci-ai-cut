@@ -22,6 +22,7 @@ from davinci_ai_cut.common.time_math import format_fraction
 from davinci_ai_cut.video_transcribe.models import (
     ChunkSplitMode,
     ChunkTokenRaw,
+    CoverageInfo,
     SpeechRegion,
     TokenRecord,
     TranscribeConfig,
@@ -83,6 +84,8 @@ class PlannedChunk:
     split_mode: ChunkSplitMode
     regions: list[tuple[int, int]]
     warnings: list[str]
+    region_methods: tuple[str, ...] = ()
+    is_fallback: bool = False
 
 
 # endregion
@@ -126,6 +129,177 @@ def compute_rms_windows(
 
 
 FALLBACK_METHOD_FULL_AUDIO = "full_audio_fallback_no_rms_region"
+FALLBACK_METHOD_UNCOVERED_GAP = "uncovered_nonzero_gap_fallback"
+MAX_AUDIT_PREVIEW_RANGES = 10
+
+
+def _merge_sample_intervals(
+    intervals: list[tuple[int, int]],
+    total_samples: int,
+) -> list[tuple[int, int]]:
+    """
+    合并整数采样半开区间 [start, end)，并钳制在 [0, total_samples] 内。
+
+    参数:
+        - intervals: 原始采样半开区间列表。
+        - total_samples: 音频总采样数。
+
+    功能:
+        - 过滤零长度或倒置区间，返回按起点升序排列、互不重叠且已合并的区间列表。
+    """
+    valid = sorted(
+        (max(0, s), min(total_samples, e))
+        for s, e in intervals
+        if min(total_samples, e) > max(0, s)
+    )
+    merged: list[tuple[int, int]] = []
+    for s, e in valid:
+        if merged and s <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _subtract_intervals(
+    base: tuple[int, int],
+    covered: list[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """
+    计算半开区间 base 减去已覆盖区间集合后的未覆盖差集。
+
+    参数:
+        - base: 待覆盖基础半开区间 [b_start, b_end)。
+        - covered: 已覆盖半开区间列表。
+
+    功能:
+        - 返回升序互不重叠的未覆盖子区间列表（严格使用整数采样索引）。
+    """
+    b_start, b_end = base
+    if b_end <= b_start:
+        return []
+    merged = _merge_sample_intervals(covered, b_end)
+    gaps: list[tuple[int, int]] = []
+    cursor = b_start
+    for s, e in merged:
+        if e <= cursor:
+            continue
+        if s >= b_end:
+            break
+        if s > cursor:
+            gaps.append((cursor, min(s, b_end)))
+        cursor = max(cursor, e)
+    if cursor < b_end:
+        gaps.append((cursor, b_end))
+    return gaps
+
+
+def _find_nonzero_subranges(
+    samples: array.array[float],
+    start: int,
+    end: int,
+    *,
+    min_zero_gap_samples: int,
+) -> list[tuple[int, int]]:
+    """
+    在指定半开区间内定位所有包含非零 PCM 采样的连续子区间。
+
+    参数:
+        - samples: 归一化 float32 音频样点序列。
+        - start: 起始采样索引（含）。
+        - end: 结束采样索引（不含）。
+        - min_zero_gap_samples: 仅当连续全零长度 >= 该值时才断开子区间。
+
+    功能:
+        - 跳过前导、尾随及足够长的纯全零静音，确保不丢弃任何 1 个非零采样。
+        - 绝不依据 RMS 阈值或时长下限排除非零音频。
+    """
+    total = len(samples)
+    lo = max(0, start)
+    hi = min(total, end)
+    if hi <= lo:
+        return []
+    # 快速路径：整段全部为零直接跳过
+    if samples[lo:hi].count(0.0) == (hi - lo):
+        return []
+
+    subranges: list[tuple[int, int]] = []
+    seg_start = -1
+    last_nonzero = -1
+    zero_run = 0
+    for idx in range(lo, hi):
+        if samples[idx] != 0.0:
+            if seg_start < 0:
+                seg_start = idx
+            last_nonzero = idx
+            zero_run = 0
+        elif seg_start >= 0:
+            zero_run += 1
+            if zero_run >= min_zero_gap_samples:
+                subranges.append((seg_start, last_nonzero + 1))
+                seg_start = -1
+                last_nonzero = -1
+                zero_run = 0
+    if seg_start >= 0 and last_nonzero >= seg_start:
+        subranges.append((seg_start, last_nonzero + 1))
+    return subranges
+
+
+def _count_nonzero_in_intervals(
+    samples: array.array[float],
+    intervals: list[tuple[int, int]],
+) -> tuple[int, list[tuple[int, int]]]:
+    """
+    精确统计给定半开区间列表中的非零采样总数，并收集含非零采样的区间。
+
+    参数:
+        - samples: 归一化 float32 音频样点。
+        - intervals: 待检查的半开区间列表。
+
+    功能:
+        - 利用 array.count(0.0) 在 C 层快速精确计算非零采样数（含 -0.0 视作 0）。
+    """
+    total_nonzero = 0
+    active_ranges: list[tuple[int, int]] = []
+    total = len(samples)
+    for s, e in intervals:
+        lo = max(0, s)
+        hi = min(total, e)
+        if hi <= lo:
+            continue
+        nz = (hi - lo) - samples[lo:hi].count(0.0)
+        if nz > 0:
+            total_nonzero += nz
+            active_ranges.append((lo, hi))
+    return total_nonzero, active_ranges
+
+
+def _compute_balanced_ownership_boundaries(
+    entries: list[tuple[int, int, int, int]],
+) -> list[int]:
+    """
+    基于相邻分段核心区间与实际输入区间计算无空洞、无越界的 ownership 边界。
+
+    参数:
+        - entries: 按时间升序排列的 (core_start, core_end, input_start, input_end) 列表。
+
+    功能:
+        - 默认取相邻核心中点 (prev_core_end + next_core_start) // 2。
+        - 强制夹紧在相邻两段实际输入边界之间：
+          - 输入重叠或相接时夹紧至 [next_input_start, prev_input_end]，消除奇数间距
+            1 采样偏移或不对称 padding 导致的 ownership 与输入不一致。
+          - 输入存在间隙时夹紧至 [prev_input_end, next_input_start]。
+    """
+    boundaries: list[int] = []
+    for idx in range(len(entries) - 1):
+        _p_cs, p_ce, _p_is, p_ie = entries[idx]
+        n_cs, _n_ce, n_is, _n_ie = entries[idx + 1]
+        mid = (p_ce + n_cs) // 2
+        mid = max(n_is, min(p_ie, mid)) if n_is <= p_ie else max(p_ie, min(n_is, mid))
+        if boundaries:
+            mid = max(boundaries[-1], mid)
+        boundaries.append(mid)
+    return boundaries
 
 
 def detect_speech_regions(
@@ -495,6 +669,344 @@ def plan_chunks(
     return planned, region_records, warnings
 
 
+def plan_chunks_with_gap_fallback(
+    samples: array.array[float],
+    sample_rate: int,
+    regions: list[tuple[int, int]],
+    config: TranscribeConfig,
+    *,
+    full_audio_fallback_applied: bool = False,
+) -> tuple[list[PlannedChunk], list[SpeechRegion], list[str]]:
+    """
+    统一规划正常 RMS 分段与未覆盖非零间隙补盲分段，重算有序 chunk_id 与 ownership（C01/C02）。
+
+    参数:
+        - samples: 完整 WAV 浮点样点。
+        - sample_rate: 采样率（Hz）。
+        - regions: detect_speech_regions 输出的采样区域列表。
+        - config: 转录配置。
+        - full_audio_fallback_applied: 是否已触发整段全音频兜底。
+
+    功能:
+        - 先按正常流程规划基础 chunks；
+        - 使用整数采样半开区间计算实际输入并集对 [0, len(samples)) 的未覆盖差集；
+        - 凡未覆盖差集中含非零 PCM 采样，按硬上限拆分生成补盲核心分段
+          （method=uncovered_nonzero_gap_fallback）；纯全零区间允许跳过；
+        - 将正常段与补盲段按时间统一排序合并规划，重建连续 chunk_id、SpeechRegion 引用、
+          以及与实际输入边界严格一致的 ownership 窗。
+    """
+    total_samples = len(samples)
+    if total_samples == 0:
+        return [], [], []
+
+    default_rms_method = f"rms_{config.rms_window_ms}ms_p95_{int(config.rms_p95_ratio * 100)}pct"
+    base_method = FALLBACK_METHOD_FULL_AUDIO if full_audio_fallback_applied else default_rms_method
+
+    pad_samples = round(config.chunk_pad_ms * sample_rate / 1000.0)
+    hard_input_max_samples = round(config.hard_input_max_ms * sample_rate / 1000.0)
+    chunk_max_samples = round(config.chunk_max_ms * sample_rate / 1000.0)
+    max_core_samples = min(chunk_max_samples, hard_input_max_samples - 2 * pad_samples)
+    if max_core_samples <= 0:
+        raise ValueError("计算得到的 max_core_samples 必须大于 0。")
+
+    initial_chunks, _initial_regions, base_warnings = plan_chunks(
+        samples,
+        sample_rate,
+        regions,
+        config,
+        region_method=base_method,
+    )
+    warnings = list(base_warnings)
+
+    # 统一收集所有待重排规划的 chunk 条目：
+    # (core_start, core_end, split_mode, g_regions, region_methods, is_fallback)
+    unified_items: list[
+        tuple[int, int, ChunkSplitMode, list[tuple[int, int]], tuple[str, ...], bool]
+    ] = []
+    for c in initial_chunks:
+        unified_items.append(
+            (
+                c.core_start_sample,
+                c.core_end_sample,
+                c.split_mode,
+                list(c.regions),
+                (base_method,),
+                full_audio_fallback_applied,
+            )
+        )
+
+    # 仅在未触发全音频兜底时检查未覆盖非零间隙（避免重复补盲）
+    if not full_audio_fallback_applied:
+        covered_inputs = _merge_sample_intervals(
+            [(c.input_start_sample, c.input_end_sample) for c in initial_chunks],
+            total_samples,
+        )
+        uncovered_gaps = _subtract_intervals((0, total_samples), covered_inputs)
+        min_zero_gap_samples = max(1, round(config.min_silence_ms * sample_rate / 1000.0))
+
+        gap_pieces_added = 0
+        for g_start, g_end in uncovered_gaps:
+            nz_subranges = _find_nonzero_subranges(
+                samples,
+                g_start,
+                g_end,
+                min_zero_gap_samples=min_zero_gap_samples,
+            )
+            for nz_start, nz_end in nz_subranges:
+                pieces = _split_oversized_region(
+                    samples,
+                    sample_rate,
+                    nz_start,
+                    nz_end,
+                    max_core_samples,
+                    config,
+                )
+                for p in pieces:
+                    unified_items.append(
+                        (
+                            p.start_sample,
+                            p.end_sample,
+                            p.split_mode,
+                            [(p.start_sample, p.end_sample)],
+                            (FALLBACK_METHOD_UNCOVERED_GAP,),
+                            True,
+                        )
+                    )
+                    gap_pieces_added += 1
+
+        if gap_pieces_added > 0:
+            warnings.append(
+                f"覆盖审计检测到 {gap_pieces_added} 个未覆盖非零音频补盲分段"
+                f"（method={FALLBACK_METHOD_UNCOVERED_GAP}），已按时间顺序纳入统一规划与 ASR 推理；"
+                "补盲区域属于不确定音频，不得整体作为确定语音保护区间。"
+            )
+
+    if not unified_items:
+        return [], [], warnings
+
+    # 统一按核心区间起点升序排列并重新分配 chunk_id 与 ownership
+    unified_items.sort(key=lambda item: (item[0], item[1]))
+    chunk_spans: list[tuple[int, int, int, int]] = []
+    for c_start, c_end, _mode, _g_regs, _methods, _is_fb in unified_items:
+        in_start = max(0, c_start - pad_samples)
+        in_end = min(total_samples, c_end + pad_samples)
+        if in_end - in_start > hard_input_max_samples:
+            raise AssertionError(
+                f"分段 [{c_start}, {c_end}) 实际输入采样数 {in_end - in_start} "
+                f"超过硬上限 {hard_input_max_samples}。"
+            )
+        chunk_spans.append((c_start, c_end, in_start, in_end))
+
+    boundaries = _compute_balanced_ownership_boundaries(chunk_spans)
+
+    planned: list[PlannedChunk] = []
+    region_records: list[SpeechRegion] = []
+    region_id = 0
+    for idx, (
+        (c_start, c_end, split_mode, g_regions, methods, is_fb),
+        (_cs, _ce, in_start, in_end),
+    ) in enumerate(zip(unified_items, chunk_spans, strict=True)):
+        own_start = 0 if idx == 0 else boundaries[idx - 1]
+        own_end = total_samples if idx == len(unified_items) - 1 else boundaries[idx]
+        right_inclusive = idx == len(unified_items) - 1
+
+        c_warnings: list[str] = []
+        if FALLBACK_METHOD_FULL_AUDIO in methods:
+            c_warnings.append(
+                "该分段源自未检测到高于 RMS 阈值区域后的完整音频兜底 ASR 策略，"
+                "请结合实际音量与识别结果复核。"
+            )
+        if FALLBACK_METHOD_UNCOVERED_GAP in methods:
+            c_warnings.append(
+                "该分段源自未覆盖非零音频间隙补盲策略，属于不确定音频区域，"
+                "不得整体作为确定语音保护区间。"
+            )
+        if split_mode == "low_energy_split":
+            c_warnings.append("该分段源自超长连续语音低能量谷底切分，边界存在上下文重叠。")
+        elif split_mode == "forced_split":
+            c_warnings.append("该分段源自超长连续语音受控强制切分，边界可能切断音节，请重点复核。")
+
+        planned.append(
+            PlannedChunk(
+                chunk_id=idx,
+                core_start_sample=c_start,
+                core_end_sample=c_end,
+                input_start_sample=in_start,
+                input_end_sample=in_end,
+                ownership_start_sample=own_start,
+                ownership_end_sample=own_end,
+                ownership_right_inclusive=right_inclusive,
+                split_mode=split_mode,
+                regions=g_regions,
+                warnings=c_warnings,
+                region_methods=methods,
+                is_fallback=is_fb,
+            )
+        )
+        eff_method = methods[0] if methods else default_rms_method
+        for rs, re_ in g_regions:
+            region_records.append(
+                SpeechRegion(
+                    region_id=region_id,
+                    start_time=format_fraction(sample_index_to_fraction(rs, sample_rate)),
+                    end_time=format_fraction(sample_index_to_fraction(re_, sample_rate)),
+                    coordinate_base="wav_relative",
+                    method=eff_method,
+                    chunk_id=idx,
+                )
+            )
+            region_id += 1
+
+    return planned, region_records, warnings
+
+
+def audit_coverage_and_ownership(
+    samples: array.array[float],
+    sample_rate: int,
+    planned_chunks: list[PlannedChunk],
+    *,
+    hard_input_max_ms: int,
+    rms_diagnostics: dict[str, Any],
+    full_audio_fallback_used: bool,
+    fallback_token_count: int = 0,
+) -> tuple[CoverageInfo, list[str]]:
+    """
+    独立审计实际 ASR 输入区间并集与各 chunk ownership 窗的非零采样一致性（C01/C02/C03）。
+
+    参数:
+        - samples: 完整 WAV 浮点样点。
+        - sample_rate: 采样率（Hz）。
+        - planned_chunks: 最终待/已执行推理的分段规划列表。
+        - hard_input_max_ms: 实际输入硬上限（毫秒）。
+        - rms_diagnostics: detect_speech_regions 输出的轻量 RMS 诊断摘要。
+        - full_audio_fallback_used: 是否使用整段全音频兜底。
+        - fallback_token_count: 源自兜底或补盲分段的顶层 token 数。
+
+    功能:
+        - 严格使用整数采样半开区间计算未覆盖非零采样数与 ownership 错配非零采样数。
+        - 检查 chunk_id 连续性、输入越界、硬上限与 ownership 无空洞/无重叠完整性。
+    """
+    total_samples = len(samples)
+    nonzero_sample_count = total_samples - samples.count(0.0)
+    hard_input_max_samples = round(hard_input_max_ms * sample_rate / 1000.0)
+    warnings: list[str] = []
+
+    covered_intervals = _merge_sample_intervals(
+        [(c.input_start_sample, c.input_end_sample) for c in planned_chunks],
+        total_samples,
+    )
+    covered_sample_count = sum(e - s for s, e in covered_intervals)
+    uncovered_intervals = _subtract_intervals((0, total_samples), covered_intervals)
+    uncovered_nz_count, uncovered_nz_ranges = _count_nonzero_in_intervals(
+        samples, uncovered_intervals
+    )
+
+    ownership_mismatch_count = 0
+    ownership_mismatch_ranges: list[tuple[int, int]] = []
+    structural_issues: list[str] = []
+
+    if planned_chunks:
+        expected_cursor = 0
+        for idx, c in enumerate(planned_chunks):
+            if c.chunk_id != idx:
+                structural_issues.append(f"chunk_id 不连续：索引 {idx} 实际为 {c.chunk_id}")
+            if not (0 <= c.input_start_sample < c.input_end_sample <= total_samples):
+                structural_issues.append(
+                    f"chunk {c.chunk_id} 输入区间越界或为空："
+                    f"[{c.input_start_sample}, {c.input_end_sample})"
+                )
+            elif (c.input_end_sample - c.input_start_sample) > hard_input_max_samples:
+                structural_issues.append(
+                    f"chunk {c.chunk_id} 输入长度超过硬上限："
+                    f"{c.input_end_sample - c.input_start_sample} > {hard_input_max_samples}"
+                )
+            if c.ownership_start_sample != expected_cursor:
+                structural_issues.append(
+                    f"chunk {c.chunk_id} ownership 左界不连续："
+                    f"期望 {expected_cursor} 实际 {c.ownership_start_sample}"
+                )
+            if c.ownership_end_sample < c.ownership_start_sample:
+                structural_issues.append(
+                    f"chunk {c.chunk_id} ownership 区间倒置："
+                    f"[{c.ownership_start_sample}, {c.ownership_end_sample})"
+                )
+            expected_cursor = c.ownership_end_sample
+
+            # 统计落在 ownership 窗内、却未进入该 chunk 自身实际输入的非零采样
+            missing_in_own = _subtract_intervals(
+                (c.ownership_start_sample, c.ownership_end_sample),
+                [(c.input_start_sample, c.input_end_sample)],
+            )
+            mm_nz, mm_ranges = _count_nonzero_in_intervals(samples, missing_in_own)
+            ownership_mismatch_count += mm_nz
+            ownership_mismatch_ranges.extend(mm_ranges)
+
+        if expected_cursor != total_samples:
+            structural_issues.append(
+                f"ownership 末尾未覆盖完整音频：止于 {expected_cursor}，总采样数 {total_samples}"
+            )
+    elif nonzero_sample_count > 0:
+        structural_issues.append("音频包含非零采样但未生成任何 ASR 分段")
+
+    gap_chunks = [c for c in planned_chunks if FALLBACK_METHOD_UNCOVERED_GAP in c.region_methods]
+    gap_intervals = _merge_sample_intervals(
+        [(c.input_start_sample, c.input_end_sample) for c in gap_chunks],
+        total_samples,
+    )
+    gap_input_samples = sum(e - s for s, e in gap_intervals)
+    gap_input_dur = format_fraction(sample_index_to_fraction(gap_input_samples, sample_rate))
+
+    input_complete = uncovered_nz_count == 0
+    ownership_complete = (ownership_mismatch_count == 0) and (len(structural_issues) == 0)
+    all_complete = input_complete and ownership_complete
+
+    if not input_complete:
+        warnings.append(
+            f"覆盖审计失败：仍有 {uncovered_nz_count} 个非零采样未被任何 ASR 输入区间覆盖。"
+        )
+    if ownership_mismatch_count > 0:
+        warnings.append(
+            f"ownership 一致性审计失败：存在 {ownership_mismatch_count} 个非零采样归属于"
+            "未覆盖该位置的 chunk（可能导致仅被相邻 padding 覆盖的有效 token 被静默丢弃）。"
+        )
+    if structural_issues:
+        warnings.append("分段结构审计异常：" + "；".join(structural_issues))
+
+    def _to_preview(ranges: list[tuple[int, int]]) -> list[dict[str, Any]]:
+        preview: list[dict[str, Any]] = []
+        for s, e in ranges[:MAX_AUDIT_PREVIEW_RANGES]:
+            preview.append(
+                {
+                    "start_sample": s,
+                    "end_sample": e,
+                    "start_time": format_fraction(sample_index_to_fraction(s, sample_rate)),
+                    "end_time": format_fraction(sample_index_to_fraction(e, sample_rate)),
+                }
+            )
+        return preview
+
+    info = CoverageInfo(
+        total_sample_count=total_samples,
+        nonzero_sample_count=nonzero_sample_count,
+        covered_input_sample_count=covered_sample_count,
+        uncovered_nonzero_sample_count=uncovered_nz_count,
+        ownership_mismatch_nonzero_sample_count=ownership_mismatch_count,
+        input_coverage_complete=input_complete,
+        ownership_coverage_complete=ownership_complete,
+        nonzero_coverage_complete=all_complete,
+        full_audio_fallback_used=full_audio_fallback_used,
+        gap_fallback_chunk_count=len(gap_chunks),
+        gap_fallback_input_sample_count=gap_input_samples,
+        gap_fallback_input_duration=gap_input_dur,
+        fallback_token_count=fallback_token_count,
+        has_fallback_source_tokens=(fallback_token_count > 0),
+        uncovered_nonzero_ranges_preview=_to_preview(uncovered_nz_ranges),
+        ownership_mismatch_ranges_preview=_to_preview(ownership_mismatch_ranges),
+        rms_diagnostics=dict(rms_diagnostics),
+    )
+    return info, warnings
+
+
 # endregion
 
 # region token 时间归属窗整合与冲突诊断（约束 C02）
@@ -545,6 +1057,8 @@ def assign_tokens_with_ownership(
     ):
         own_start = sample_index_to_fraction(chunk.ownership_start_sample, sample_rate)
         own_end = sample_index_to_fraction(chunk.ownership_end_sample, sample_rate)
+        source_method = ",".join(chunk.region_methods) if chunk.region_methods else None
+        is_fallback_source = chunk.is_fallback
         updated_raw: list[ChunkTokenRaw] = []
 
         for tok in raw_tokens:
@@ -579,6 +1093,8 @@ def assign_tokens_with_ownership(
                         is_multi_char=tok.is_multi_char,
                         is_empty=tok.is_empty,
                         flags=list(tok.flags),
+                        source_method=source_method,
+                        is_fallback_source=is_fallback_source,
                     )
                 )
                 token_id += 1
@@ -681,6 +1197,8 @@ def assign_tokens_with_ownership(
                         is_multi_char=tok.is_multi_char,
                         is_empty=tok.is_empty,
                         flags=list(tok.flags),
+                        source_method=source_method,
+                        is_fallback_source=is_fallback_source,
                     )
                 )
                 token_id += 1

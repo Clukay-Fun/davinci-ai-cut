@@ -47,10 +47,10 @@ from davinci_ai_cut.video_transcribe.models import (
     sample_index_to_fraction,
 )
 from davinci_ai_cut.video_transcribe.speech_regions import (
-    FALLBACK_METHOD_FULL_AUDIO,
     assign_tokens_with_ownership,
+    audit_coverage_and_ownership,
     detect_speech_regions,
-    plan_chunks,
+    plan_chunks_with_gap_fallback,
 )
 from davinci_ai_cut.video_transcribe.time_mapping import (
     evaluate_time_mapping,
@@ -70,9 +70,11 @@ def _compute_usability(
     *,
     no_speech_region: bool = False,
     no_speech_reason: str | None = None,
+    incomplete_coverage: bool = False,
+    incomplete_coverage_reason: str | None = None,
 ) -> UsabilityInfo:
     """
-    综合容器时间映射、ASR 时间戳审计与语音区域兜底结论，生成 UsabilityInfo（约束 C04）。
+    综合容器时间映射、ASR 时间戳、语音区域兜底与覆盖审计结论，生成 UsabilityInfo（C03/C04）。
 
     参数:
         - tm_mappable: 时间映射是否可靠。
@@ -81,10 +83,13 @@ def _compute_usability(
         - asr_error_reasons: ASR 异常原因列表。
         - no_speech_region: 是否因无可用语音区域且无有效兜底转录而不可直接自动剪辑。
         - no_speech_reason: 无可用语音区域原因说明。
+        - incomplete_coverage: 是否存在未覆盖非零采样或 ownership 与输入不一致。
+        - incomplete_coverage_reason: 覆盖审计失败原因说明。
 
     功能:
-        - 明确区分五类状态：usable / unusable_time_mapping / unusable_asr_timestamps /
-          unusable_no_speech_region / unusable_both。
+        - 明确区分六类状态：usable / unusable_time_mapping / unusable_asr_timestamps /
+          unusable_no_speech_region / unusable_incomplete_coverage / unusable_both。
+        - usable_for_auto_cut=True 仅表示满足当前技术准入，不保证文本准确或无底噪幻觉。
     """
     asr_ok = not has_severe_asr_error
     reasons: list[str] = []
@@ -94,6 +99,10 @@ def _compute_usability(
         reasons.extend(asr_error_reasons)
     if no_speech_region:
         reasons.append(no_speech_reason or "未检测到有效语音区域，禁止直接自动剪辑。")
+    if incomplete_coverage:
+        reasons.append(
+            incomplete_coverage_reason or "非零音频输入覆盖或 ownership 审计未通过，禁止自动剪辑。"
+        )
 
     status: UsabilityStatus
     if not tm_mappable and not asr_ok:
@@ -102,6 +111,8 @@ def _compute_usability(
         status = "unusable_time_mapping"
     elif not asr_ok:
         status = "unusable_asr_timestamps"
+    elif incomplete_coverage:
+        status = "unusable_incomplete_coverage"
     elif no_speech_region:
         status = "unusable_no_speech_region"
     else:
@@ -111,7 +122,9 @@ def _compute_usability(
         status=status,
         time_mapping_mappable=tm_mappable,
         asr_timestamps_usable=asr_ok,
-        usable_for_auto_cut=(tm_mappable and asr_ok and not no_speech_region),
+        usable_for_auto_cut=(
+            tm_mappable and asr_ok and not no_speech_region and not incomplete_coverage
+        ),
         reasons=reasons,
     )
 
@@ -206,12 +219,12 @@ def transcribe_video(
     global_warnings.extend(region_warnings)
 
     fallback_applied = bool(rms_diag.get("fallback_applied"))
-    planned_chunks, speech_region_records, plan_warnings = plan_chunks(
+    planned_chunks, speech_region_records, plan_warnings = plan_chunks_with_gap_fallback(
         samples,
         sr,
         raw_regions,
         cfg,
-        region_method=FALLBACK_METHOD_FULL_AUDIO if fallback_applied else None,
+        full_audio_fallback_applied=fallback_applied,
     )
     global_warnings.extend(plan_warnings)
 
@@ -314,6 +327,8 @@ def transcribe_video(
                     infer_ms=chunk_infer_ms_list[idx],
                     raw_tokens=updated_raw_tokens[idx],
                     warnings=chunk_warnings_all[idx],
+                    region_methods=list(pchunk.region_methods),
+                    is_fallback=pchunk.is_fallback,
                 )
             )
     else:
@@ -321,6 +336,27 @@ def transcribe_video(
         combined_text = ""
         dropped_overlap = []
         boundary_conflicts = []
+
+    fallback_token_count = sum(1 for t in top_tokens if t.is_fallback_source)
+    coverage_info, coverage_warnings = audit_coverage_and_ownership(
+        samples,
+        sr,
+        planned_chunks,
+        hard_input_max_ms=cfg.hard_input_max_ms,
+        rms_diagnostics=rms_diag,
+        full_audio_fallback_used=fallback_applied,
+        fallback_token_count=fallback_token_count,
+    )
+    global_warnings.extend(coverage_warnings)
+
+    incomplete_coverage = not coverage_info.nonzero_coverage_complete
+    incomplete_coverage_reason: str | None = None
+    if incomplete_coverage:
+        incomplete_coverage_reason = (
+            "非零音频覆盖或 ownership 一致性审计未通过"
+            f"（uncovered_nonzero={coverage_info.uncovered_nonzero_sample_count}，"
+            f"ownership_mismatch={coverage_info.ownership_mismatch_nonzero_sample_count}）。"
+        )
 
     no_speech_region = False
     no_speech_reason: str | None = None
@@ -345,6 +381,8 @@ def transcribe_video(
         asr_error_reasons=asr_error_reasons,
         no_speech_region=no_speech_region,
         no_speech_reason=no_speech_reason,
+        incomplete_coverage=incomplete_coverage,
+        incomplete_coverage_reason=incomplete_coverage_reason,
     )
 
     config_snapshot = {k: v for k, v in asdict(cfg).items() if k != "model_dir"}
@@ -383,6 +421,7 @@ def transcribe_video(
         dropped_overlap_tokens=dropped_overlap,
         warnings=global_warnings,
         config_snapshot=config_snapshot,
+        coverage=coverage_info,
     )
 
 
