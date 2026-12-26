@@ -94,6 +94,11 @@ def format_fraction(value: Fraction) -> str:
     return f"{value.numerator}/{value.denominator}"
 
 
+def nearest_frame(seconds: Fraction, fps: Fraction) -> int:
+    """相对时间线起点的最近帧，半帧向上取整，仅供导入定位。"""
+    return (seconds * fps + Fraction(1, 2)) // 1
+
+
 def relative_deviation(value: Fraction, reference: Fraction) -> Fraction:
     """
     计算 value 相对正基准值 reference 的相对偏差。

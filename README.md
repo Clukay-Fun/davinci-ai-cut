@@ -4,16 +4,16 @@
 
 ## 当前进度
 
-当前进度：**3/8 模块已完成并冻结**，下一模块为 `fcpxml_builder`（待按 Workflow V2.0 进入阶段 A）。按照 [AGENTS.md](AGENTS.md) 约定顺序推进，做到哪个模块建哪个目录：
+**模块 1–3 已完成并冻结。模块 4–8 已实现，待集中审查。** 模块 4、5、8 合并前须通过人工验收。
 
 1. `video_probe`：**已完成并冻结**（CLI 子命令 `probe`）
 2. `video_transcribe`：**已完成并冻结（PR #3 已合入，后续升级素材身份契约 `schema_version = "1.1"`）**（CLI 子命令 `transcribe`；使用单一引擎 SenseVoice INT8 + Python `sherpa-onnx==2.0.1` CPU 本地离线推理；输出版本化 `transcript.json`，含素材文件 SHA-256 与字节大小指纹、原生 token 时间点、声学语音区域、覆盖审计与音频 PTS 时间映射审计）
 3. `silence_report`：**已完成并冻结（PR #4 已合入）**（CLI 子命令 `silence-report`；基于 16kHz 声学分析与 `schema 1.1` 转录结果检测停顿及疑似换气，输出 `silence_report` `schema_version = "1.0"` JSON，仅产出裁切时间区间）
-4. `fcpxml_builder`：未开始（**下一模块**；合并前须完成 DaVinci Resolve 免费版导入与时间线人工验收；计划参考 `protectCaptionSpeechRanges` 用转写时间戳保护语音区间，并同时输出按剪切后时间线重算的 `.srt`）
-5. `subtitle_align`：未开始（合并前须完成原文字幕对齐与实际字幕效果人工验收；计划参考 `core/transcribe.ts` 与 `core/align.ts` 算法并同步迁移对应测试用例）
-6. `cover_extract`：未开始（计划参考 `core/daily-cover.ts` 候选帧清晰度/动作量打分算法并同步迁移对应测试用例）
-7. `reference_analyze`：未开始（计划参考 `compare` 中的场景切点检测与响度包络相关算法并同步迁移对应测试用例）
-8. `video_review`：未开始（合并前须完成真实成片检查与结果可用性人工验收；放弃工程几何断言，仅借鉴安全区比例、挡脸阈值与抽帧查重影经验）
+4. `fcpxml_builder` 生成原片粗剪时间线与双向时间映射（`fcpxml-builder`）
+5. `subtitle_align` 根据文案、转录与实际时间映射生成字幕及差异报告（`subtitle-align`）
+6. `cover_extract` 抽取清晰稳定的 PNG 候选（`cover-extract`）
+7. `reference_analyze` 分析镜头节奏、响度及可用的字幕位置（`reference-analyze`）
+8. `video_review` 定位成片画面、字幕和遮挡问题（`video-review`）
 
 迁移约定：每次迁移算法时同步迁移对应测试用例；不迁移网页工作台和渲染管线。
 
@@ -49,6 +49,11 @@ uv run davinci-ai-cut --help
 uv run davinci-ai-cut probe --help
 uv run davinci-ai-cut transcribe --help
 uv run davinci-ai-cut silence-report --help
+uv run davinci-ai-cut fcpxml-builder --help
+uv run davinci-ai-cut subtitle-align --help
+uv run davinci-ai-cut cover-extract --help
+uv run davinci-ai-cut reference-analyze --help
+uv run davinci-ai-cut video-review --help
 ```
 
 ### `video_probe`：探测视频元数据与疑似 VFR
@@ -95,8 +100,8 @@ uv run python -m davinci_ai_cut.video_probe /path/to/video.mp4
 - `video_start_time` / `audio_start_time`：流起始时间坐标（精确分数秒，允许 `0` 或负值）。
 - `duration` / `container_duration`：持续时间长度（精确分数秒）。
 - `PTS interval`（`pts_interval_stats` 内各间隔）：相邻显示帧的时间差（精确分数秒）。
-- `Whisper timestamp`：后续转写模块输出的相对实际转录输入音频的时间。
-- `Timeline timestamp`：后续时间线模块生成的剪辑后时间线坐标。
+- `wav_relative_time` 是相对实际转录输入音频的时间。
+- `timeline_time` 是剪辑后的时间线坐标。
 - 当音频提取未引入额外时间偏移时，转录时间映射至视频相对时间的公式为：`video_relative_time = transcription_time + audio_start_time - video_start_time`。起始时间缺失（`null`）时不得擅自假定为零。
 
 已知待办（Issue，暂未创建远端 Issue）：
@@ -112,7 +117,7 @@ uv run python -m davinci_ai_cut.video_probe /path/to/video.mp4
 - 本次中文样本中 SenseVoice 输出原生单字 token（`193/193`），更利于后续以原稿为准的逐字对齐。
 - 本次实验配置下 MLX Whisper `word_timestamps=True` 在全部句间停顿处（原片 `14/14`、成片 `13/13`）存在明显吞并停顿静音现象。
 - SenseVoice 在推理速度、内存与磁盘占用上具备实际优势（且无需引入 `torch`/`mlx` 等重型依赖）。
-- 已知局限：SenseVoice 不提供原生 token 结束时间（`durations=[]`，输出 `native_end_time: null`），时间戳量化网格为 `60ms`，无标点；后续由 `silence_report` 与 `fcpxml_builder` 结合声学检测建立语音保护区间。
+- 已知局限：SenseVoice 不提供原生 token 结束时间（`durations=[]`，输出 `native_end_time: null`），时间戳量化网格为 `60ms`，无标点；由 `silence_report` 结合声学检测建立语音保护区间，`fcpxml_builder` 仅消费经审计的建议。
 
 ```bash
 # 通过 --model-dir 显式指定模型目录（也可设置 DAVINCI_AI_CUT_SENSEVOICE_MODEL_DIR）
@@ -205,6 +210,82 @@ uv run python -m davinci_ai_cut.silence_report /path/to/video.mp4 \
 - `silence_report` 只输出结构化裁切时间区间；后续 `fcpxml_builder` 必须引用原始音视频素材，严禁以分析 WAV 替换原始音轨。
 - 未经批准不引入自动增益、降噪、EQ、变速或变调。
 
+### 粗剪与字幕
+
+已有同一原片的 `transcript.json`（1.1）和 `silence_report.json`（1.0）时，可直接从这里开始。文案用 UTF-8 纯文本，每行作为一条期望字幕。也可使用 SRT 的正文和分行，原有时间码不参与文案对齐。
+
+```bash
+uv run davinci-ai-cut fcpxml-builder workspace/source.mov \
+  --silence-report workspace/silence_report.json \
+  --output workspace/edit/rough.fcpxml \
+  --map-output workspace/edit/timeline_map.json
+
+uv run davinci-ai-cut subtitle-align workspace/source.mov \
+  --script workspace/script.txt \
+  --transcript workspace/transcript.json \
+  --timeline-map workspace/edit/timeline_map.json \
+  --output workspace/edit/aligned.srt \
+  --report workspace/edit/alignment_report.json
+```
+
+**原片粗剪**使用模块 3 的准入函数，复查来源区间、保护时长、边缘留量、完整线性时间映射，以及原片大小、SHA-256、流索引、起点和时长。仅支持能确定一条视频轨和一条音频轨的原始媒体。全量扫描确定的 `cfr`、`mild_jitter` 可用。明显 VFR、未知或截断扫描、仅有容器时长、冲突时间码均拒绝。默认用探测的标准时间线帧率，显式 `--fps 30000/1001` 仍须与素材相符。可用 `--timeline-name` 指定时间线名。
+
+- 输入已经是视频相对秒，音频起点偏移只计一次。用精确分数秒乘帧率，删除起点向上、终点向下取整。删除区间量化为空时保留画面并记录原因。保留段为删除段的补集，含仅一帧的片段。
+- 源时长不是整帧时，最后一个片段保留到精确源终点。如果末次删除会孤立半帧或其他不足一帧的尾段，少删一整帧。JSON 中的帧上界向上取整只用于计数，不能代替片段结束秒数。
+- [FCPXML 1.10](https://developer.apple.com/documentation/professional-video-applications/document-type-definition) 使用原始文件 URI、显示宽高和原生音频信息，不添加画面变换或音效。源内嵌时间码只影响资产及素材入点。项目从零开始，导入后须核对方向、剪口、首尾帧、音质及画音同步。
+- 未指定 `--map-output` 时生成同名 `.timeline_map.json`。要重映射一份**原片时间轴**上的现有字幕，可在上面的粗剪命令同时加 `--input-srt workspace/source.srt --output-srt workspace/edit/remapped.srt`。跨剪口按片段保留全文，拆分、截短、整条删除或取整到零都有记录。成片字幕不能当作原片时间轴来重映射。
+
+**时间映射 API** 由 `davinci_ai_cut.fcpxml_builder` 导出，`TimelineMap.from_dict(payload)` 会按原建议重建并核对派生区间。映射 JSON 1.0 保存 `source`、`timeline`、`original_suggested_cuts`、`applied_cuts`、`dropped_cuts`、`kept_segments`、`srt_remap` 与 `warnings`。
+
+| 接口 | 坐标与结果 |
+| --- | --- |
+| `map_source_time(t)` | 传入原片相对秒，返回 `kept`、`deleted` 或 `out_of_bounds`。被删除的点不会吸附到剪口 |
+| `map_timeline_time(t)` | 反查剪后时间对应的源时间。切口落在下一片段，时间线终点对应最后保留段终点 |
+| `map_source_range(a, b)` / `map_timeline_range(a, b)` | 按片段返回有序交集，含两套坐标、片段编号及部分覆盖标记 |
+| `deleted_ranges(a, b)` | 返回区间内被删除的源时间段 |
+
+所有时间参数均用 `Fraction` 秒，区间左闭右开。时间线与原始转录通过素材身份及主流信息关联。
+
+**原文对齐**用编辑距离匹配 token 和文案。只对匹配键做归一化，保留文案字形、标点、分行和有证据的重复句。金额须整组匹配，常用四位以内基数及逐位读法均可识别。数字、否定词或缺乏上下文的误读不自动纠正。可能的漏读、额外口播、复述及改口写入 `differences`，孤立误识按文案显示时也保留原识别字供核对。报告中的 `normalized_equivalents` 记录等价写法。
+
+- 时间来自原生 token 起点，显示末端优先用附近 RMS 候选尾界，缺失时估计保留 240ms。下一起点仅限制重叠。跨剪口或相邻起点间距超过 `--max-gap-ms`（默认 800）会拆分。未读内容不补时间。多个字共用同一起点时不能推断逐字间隔。
+- 竖屏按时间映射里的显示宽高判断，默认每行约 9 个全角字。可用 `--max-line-width 8` 收紧，或用 `--max-line-width 0` 保留原分行。横屏和宽高未知时默认保留。单行放不下时，按标点、词组、起点间隔及两行宽度选择换行点，尽量保留同一条字幕的起止时间。双行仍放不下时，只在同一保留段内以独立的下一个 token 起点断句。无法安全断开的文字原样保留，见 `summary.layout_overflow_indices`。
+- `cues[].script` 记录对应原文，`display_text` 为 SRT 实际排版，`line_widths` 按中英文、数字和标点估算。字号和描边会影响实际宽度，请在 Resolve 里复核。1080×1920 可先水平居中、左右各留约 10% 画宽，检查最长行和双行底部，必要时缩小轨道字号。
+- **核对导入落点**。报告的 `first_cue_frame` 是按 `timeline_fps` 取最近帧的首条字幕左缘，相对时间线起点从 0 计。比如 30 fps 下首条从 594 ms 开始，零起点项目应落在 `00:00:00:18` 附近。拖放若把首条吸到零帧，需把首条左缘对准该位置并保持其余字幕相对间隔。已保留片头空白时无需再移动。再核对剪口两侧及尾句，不要根据单句误差平移 SRT。
+- 单次匹配最多 2500 万个动态规划单元。未指定 `--report` 时生成同名 `.alignment.json`（1.0）。无可用字幕时仅生成差异报告并返回 2。已有旧字幕文件会保留，请按本次命令退出码使用产物。
+
+### 封面、参考视频和成片检查
+
+```bash
+uv run davinci-ai-cut cover-extract workspace/source.mov \
+  --start 0 --interval 1/2 --count 5 --min-gap 2 --output-dir workspace/covers
+
+uv run davinci-ai-cut video-review workspace/exported.mp4 \
+  --srt workspace/exported.srt --output workspace/video_review.json
+
+uv run davinci-ai-cut reference-analyze workspace/exported.mp4 \
+  --review-report workspace/video_review.json --output workspace/reference_report.json
+```
+
+**封面**按显示帧 PTS 在 `[--start, --end)` 内抽样，默认至片尾。首选达到清晰度门槛、附近两帧动作量小的画面。后续在质量达到剩余最佳分数 90% 的候选中，优先选择与已选画面差异大的帧。算法不判断表情，最终自然度由人工确认。
+
+- `--min-gap` 控制时间间隔，`--duplicate-threshold` 控制平均灰度差。另用分块均值比较亮度补偿后的结构差异，`--similarity-threshold` 默认 0.97，达到该值即去重。相似度越接近 1，画面越相似。
+- `cover_report.json` 记录清晰度、动作量、质量、候选间比较和选取原因。`selection.discarded` 列出淘汰依据。候选不足时少出图并提示原因，全部缺乏细节时仅保留一张标记样本。每次最多 1000 个采样窗口、32 张原显示尺寸 PNG。旧目录多余的 PNG 不会自动清理，以本次候选清单为准。
+
+**成片检查**按显示方向逐帧解码。`issues` 提供时间、级别、依据及局限。结合 `checks` 查看已实际执行的检查。
+
+- 按 `--border-ratio`、`--min-border-ms` 检查持续黑边。全黑帧、暗底前景单列。末尾突然切入的持续暗底，若有被黑色环绕且变化的前景，可提示 `end_card_candidate`。图卡意图须人工核对。
+- 缩略图相邻帧完全相同和仅相似分别计数。相似度由 `--still-difference` 控制，达到 `--min-still-ms` 后结合前后运动区分静态场景、疑似冻结与不确定的定格。`temporal_blend` 另查三帧中移动区域接近前后帧等权混合的线索。缩放、运动模糊和转场仍会干扰，`ghosting` 保持未验证，不能据此排除其他重影。
+- 提供配套 SRT 且 macOS Swift、Vision 可用时，均匀抽查最多 `--max-vision-samples` 条（默认 120）。每条按 30%、50%、65%、75%、85%、90% 取不同采样帧。缺少完整匹配时，可按邻近稳定字幕位置局部补查，须至少两帧完整匹配。识别框还原至显示画面，人脸取自同一时刻的全帧。
+- 逐字补齐、持续缺少同一端文字、超出参考安全区和无法定位分别记录。仅在显示后段仍有多帧持续缺字证据时提示疑似截断。字幕框覆盖人脸框超过 25% 时提示复核。字幕定位、人脸定位、安全区、截断和同帧遮挡各自提供 `checked_cues`、`total_cues`、`coverage_ratio` 和 `unverified_cues`。抽样覆盖率不代表逐帧通过。
+
+**参考分析**用 FFmpeg 的场景分数和实际显示 PTS 筛选视觉变化，默认 `--scene-threshold 0.3 --min-cut-gap-ms 40`。可省略 `--review-report`，只有同素材且有可靠 OCR 证据时才统计抽样字幕位置。
+
+- `scene_detection.cuts` 保留全部变化候选。根据邻帧的变化范围、空间分布和持续性区分中性变化、局部叠加、全局变化及疑似换镜。`rhythm.visual_changes_per_minute` 统计全部变化。`cuts_per_minute`、`cut_count`、片段时长及 10 秒分窗中的换镜数仅按疑似换镜计算，不代表人工确认。
+- `loudness_envelope` 按 `--window-ms`（默认 100）统计全声道 RMS dBFS。静音读数用 `null`，保留尾部短窗。`coverage` 给出每声道解码样本数、时长及窗口 PTS 间距偏差，`level_summary` 记录峰谷和相邻有限读数最大变化。未做 LUFS 加权，音量不参与换镜判断。
+
+模块 4–8 的 JSON 均使用各自的 `schema_version = "1.0"`。五个命令默认拒绝覆盖输出，`--overwrite` 仍会保护输入及其别名。每个文件单独原子发布，多文件发布遇到普通写入异常会尝试回滚。参数、身份不符或 I/O 错误返回 1。粗剪安全准入拒绝时返回 2，不生成新时间线。检查程序返回 0 仅表示执行成功，人工验收仍需使用实际文件。
+
 ## 开发与检查
 
 ```bash
@@ -222,6 +303,11 @@ src/davinci_ai_cut/
   video_probe/     视频元数据与疑似 VFR 探测模块
   video_transcribe/ 本地 SenseVoice 离线语音转录、素材身份快照与时间映射审计模块
   silence_report/  停顿/疑似换气检测与安全裁切区间报告模块
+  fcpxml_builder/  粗剪文件、双向时间映射与原片字幕重映射
+  subtitle_align/  文案对齐、时间分配与差异报告
+  cover_extract/   封面筛选与原显示尺寸 PNG 输出
+  reference_analyze/ 参考视频节奏和响度分析
+  video_review/    成片检查与本地 Vision 辅助脚本
 tests/             单元与集成测试（动态生成临时样本，不提交素材）
 scripts/           环境检查脚本
 workspace/         本地素材与输出（已加入 .gitignore，不提交）
