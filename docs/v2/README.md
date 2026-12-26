@@ -1,6 +1,6 @@
 # DaVinci AI Cut V2.0 规划与预研归档
 
-**阶段 A 方案经 Tu 有条件通过，修订稿待最终审查。** 本轮明确了[模块 16 的两个里程碑](phase-a/development.md#模块-16-的两个里程碑)和[模块 10 的逐项验收门槛](phase-a/acceptance.md#模块-10-人像美化)。[架构与开发规划](phase-a/README.md)保留四层分工和完整首版范围。V1.0 八个模块继续冻结，V2.0 正式开发尚未启动，产品验收为 0/12。
+[阶段 A 方案](phase-a/README.md)已随 [PR #8](https://github.com/Clukay-Fun/davinci-ai-cut/pull/8) 合入。当前进入[阶段 B](phase-b/README.md)，以[进度及验收记录](phase-b/acceptance.md)为准。阶段 A 与预研保留当时状态，V1.0 八个模块继续冻结。
 
 ## PR #7 预研归档
 
