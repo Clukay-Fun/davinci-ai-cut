@@ -65,13 +65,13 @@ func menu(_ path: [String]) {
   }
   press(item)
 }
-func target() -> AXUIElement {
+func target(_ expected: String = project) -> AXUIElement {
   checkedSession()
   let main = unique(
     windows().filter { title($0).hasPrefix("DaVinci Resolve by Blackmagic Design") },
     "no editor window")
   let controls = children(main)
-  guard controls.contains(where: { role($0) == "AXButton" && title($0) == project }),
+  guard controls.contains(where: { role($0) == "AXButton" && title($0) == expected }),
     value(main, "AXMinimized") as? Bool == false
   else { stop("other project or minimized") }
   return main
@@ -97,6 +97,9 @@ func newProject() {
     role($0) == "AXButton" && title($0) == "新建项目"
   }
   press(unique(buttons, "new button missing"))
+  nameNewProject()
+}
+func nameNewProject() {
   usleep(500000)
   let dialog = unique(windows().filter { title($0) == "新建项目" }, "new dialog missing")
   let field = unique(
@@ -136,6 +139,32 @@ if !app.isActive {
   usleep(600000)
 }
 checkedSession()
+if args[1] == "next" {
+  let data = FileHandle.standardInput.readDataToEndOfFile()
+  guard let verified = try JSONSerialization.jsonObject(with: data) as? [String: String],
+    let previous = verified["project"], let nonce = verified["request"],
+    nonce.range(of: "^[a-f0-9]{32}$", options: .regularExpression) != nil,
+    previous.range(of: "^DAC_[a-f0-9]{32}(_restore)?$", options: .regularExpression) != nil,
+    previous != project, windows().count == 2
+  else { stop("unverified prior task") }
+  let prior = target(previous)
+  let console = unique(windows().filter { title($0).isEmpty }, "activity unknown")
+  let fields = children(console).filter { role($0) == "AXTextArea" }
+  guard fields.count == 2, content(fields[0]).isEmpty,
+    content(fields[1]).contains("DAC2/" + nonce + "/"),
+    !children(prior).contains(where: { ["经过编辑", "Edited"].contains(content($0)) }),
+    let close = value(console, "AXCloseButton")
+  else { stop("prior editor busy or unsaved") }
+  press(close as! AXUIElement)
+  usleep(450000)
+  let active = target(previous)
+  guard windows().count == 1,
+    !children(active).contains(where: { ["经过编辑", "Edited"].contains(content($0)) })
+  else { stop("prior editor changed") }
+  menu(["文件", "新建项目…"])
+  nameNewProject()
+  exit(0)
+}
 if args[1] == "create" {
   newProject()
   exit(0)
@@ -237,6 +266,12 @@ if args[1] == "call" {
       "subtitle_style/captions.lua")
     program = program.replacingOccurrences(
       of: "--@captions", with: try String(contentsOf: file, encoding: .utf8))
+  }
+  if q["colors"] != nil {
+    let file = src.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(
+      "color_grade/native.lua")
+    program = program.replacingOccurrences(
+      of: "--@colors", with: try String(contentsOf: file, encoding: .utf8))
   }
   let body = program.split(separator: "\n").filter {
     !$0.hasPrefix("--")

@@ -16,17 +16,22 @@ def configure_parser(parser):
     start = commands.add_parser("submit", help="核验 V1 输入并持久化安全控制任务")
     start.add_argument("--inputs", type=Path, required=True)
     start.add_argument("--saturation", type=float, default=0.35)
+    start.add_argument("--grade", type=Path, help="按模块 09 计划调色并重开旁路")
     start.add_argument("--captions", type=Path, help="用模块 12 样式生成原生字幕和重开对照")
     start.add_argument("--retries", type=int, default=2)
+    analyze = commands.add_parser("analyze-color", help="逐段测量亮度与通道，输出本机 JSON")
+    analyze.add_argument("--inputs", type=Path, required=True)
     commands.add_parser("status", help="查看本机进度")
-    commands.add_parser("create", help="从 Resolve 本地项目管理器创建独立工程")
+    new = commands.add_parser("create", help="从本地管理器或已验证的前一任务创建独立工程")
+    new.add_argument("--from-task", type=Path, help="已交付且仍在前台的任务目录")
     note = commands.add_parser("note", help="附加人工操作记录")
     note.add_argument("--action", required=True)
     note.add_argument("--reason", required=True)
     resume = commands.add_parser("resume", help="核对现场并继续，遇到环境冲突则等待")
     resume.add_argument("--once", action="store_true")
     for sub in commands.choices.values():
-        sub.add_argument("directory", type=Path)
+        if sub is not analyze:
+            sub.add_argument("directory", type=Path)
 
 
 def display(s):
@@ -42,7 +47,7 @@ def display(s):
     print(json.dumps(summary, ensure_ascii=False), flush=True)
 
 
-def create(folder):
+def create(folder, previous=None):
     from .driver import context
     from .store import current, save, writer
 
@@ -52,7 +57,15 @@ def create(folder):
         context(folder, s)
         save(folder, s, "create_intent")
         try:
-            require(bridge.invoke("create", s["project"]) == "created", "工程创建未确认")
+            if previous is not None:
+                from .driver import authorize_switch
+
+                match = authorize_switch(previous.absolute())
+                save(folder, s, "verified_previous", previous=match)
+                result = bridge.invoke("next", s["project"], match)
+            else:
+                result = bridge.invoke("create", s["project"])
+            require(result == "created", "工程创建未确认")
         except bridge.Waiting as exc:
             save(folder, s, "wait", status="waiting", error=str(exc))
             return s
@@ -64,8 +77,17 @@ def run_command(args: argparse.Namespace):
     from .driver import advance, record_intervention
     from .store import current, submit
 
-    folder = args.directory.absolute()
     try:
+        if args.operation == "analyze-color":
+            from davinci_ai_cut.color_grade import analyze
+
+            from .baseline import admit
+
+            bundle = load(args.inputs)
+            _, tm = admit(bundle)
+            print(json.dumps(analyze(bundle, tm)))
+            return 0
+        folder = args.directory.absolute()
         match args.operation:
             case "submit":
                 state = submit(
@@ -73,10 +95,11 @@ def run_command(args: argparse.Namespace):
                     folder,
                     args.retries,
                     args.saturation,
+                    grade=load(args.grade) if args.grade else None,
                     captions=load(args.captions) if args.captions else None,
                 )
             case "create":
-                state = create(folder)
+                state = create(folder, args.from_task)
             case "note":
                 state = record_intervention(folder, args.action, args.reason)
             case "status":

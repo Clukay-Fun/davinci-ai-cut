@@ -151,6 +151,7 @@ local function render(p,t)
     check(status=="Complete" or status=="Ready" or status=="Rendering","render_failed")
 end
 --@captions
+--@colors
 local function run()
     local pm=resolve:GetProjectManager()
     local p=pm:GetCurrentProject()
@@ -225,7 +226,7 @@ local function run()
     end
     local item=snapshot(t)
     stamp(t,q.step=="duplicate" or q.step=="materialize")
-    grade(item)
+    if q.colors then colors(t) else grade(item) end
     if q.captions then captions(t) end
     if q.step=="duplicate" or q.step=="materialize" or q.step=="apply" or q.step=="bypass" or q.step=="confirmImport" then
         check(pm:SaveProject(),"save")
@@ -246,7 +247,7 @@ local function run()
         check(named(pm:GetProjectListInCurrentFolder(),q.restore),"restore_missing")
         out.imported=q.restore
     else
-        check(q.step=="prepare" or q.step=="rebind","invalid_step")
+        check(q.step=="prepare" or q.step=="rebind" or q.step=="inspect","invalid_step")
     end
 end
 local ok,err=pcall(run)

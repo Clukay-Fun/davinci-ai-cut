@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "grades"
+  ],
+  "properties": {
+    "grades": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 256,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "segment",
+          "slope",
+          "offset",
+          "power",
+          "saturation",
+          "reason"
+        ],
+        "properties": {
+          "segment": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9999
+          },
+          "slope": {
+            "type": "array",
+            "minItems": 3,
+            "maxItems": 3,
+            "items": {
+              "type": "number",
+              "minimum": 0.8,
+              "maximum": 1.2
+            }
+          },
+          "offset": {
+            "type": "array",
+            "minItems": 3,
+            "maxItems": 3,
+            "items": {
+              "type": "number",
+              "minimum": -0.08,
+              "maximum": 0.08
+            }
+          },
+          "power": {
+            "type": "array",
+            "minItems": 3,
+            "maxItems": 3,
+            "items": {
+              "type": "number",
+              "minimum": 0.8,
+              "maximum": 1.2
+            }
+          },
+          "saturation": {
+            "type": "number",
+            "minimum": 0.72,
+            "maximum": 1.25
+          },
+          "reason": {
+            "type": "string",
+            "pattern": "^[^\\x00-\\x1f]{1,300}$"
+          }
+        }
+      }
+    }
+  }
+}
