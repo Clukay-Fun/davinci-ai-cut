@@ -387,14 +387,18 @@ def advance(folder, send=bridge.call):
             if (
                 step == "backup"
                 and ctx[-1].get("schema_version") in ("2.1", "2.3", "2.4", "2.5", "2.6", "2.7")
-                and "preview" not in state
+                and "source_picture" not in state.get("preview", {})
             ):
                 if ctx[-1]["schema_version"] in ("2.3", "2.4", "2.5", "2.6", "2.7"):
                     from .sequence import preview
                 else:
                     from davinci_ai_cut.subtitle_style.evidence import preview
 
+                from .verify import check_baseline
+
+                baseline = check_baseline(output(folder, "before"), ctx[0], ctx[1])
                 evidence = preview(folder, ctx[1], ctx[-1])
+                evidence["source_picture"] = baseline
                 context(folder, state)
                 save(folder, state, "checked_preview", preview=evidence)
             q = request_for(folder, state, *ctx)

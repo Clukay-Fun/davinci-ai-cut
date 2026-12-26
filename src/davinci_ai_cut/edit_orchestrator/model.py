@@ -4,13 +4,14 @@ import json
 import os
 import shutil
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .baseline import _invalid, _unique, canonical, digest, fingerprint, load, require
 from .plan import _check
 from .store import publish
-from .verify import tool
+from .verify import tool, video_selector
 
 DISABLED = [
     "shell_tool",
@@ -49,17 +50,40 @@ def number(low, high, kind="number"):
     return dict(type=kind, minimum=low, maximum=high)
 
 
-def sheet(path, source, frames):
+@dataclass(frozen=True)
+class Sample:
+    path: Path
+    frames: list[int]
+    source: dict
+    stream_index: int | None = None
+
+    def evidence(self):
+        require(fingerprint(self.path) == self.source, "采样文件与准入或渲染记录不符")
+        entry = dict(source=self.source, frames=self.frames)
+        if self.stream_index is not None:
+            video_selector(self.stream_index)
+            entry["video_stream_index"] = self.stream_index
+        return entry
+
+
+def sheet(path, source, frames, stream_index=None):
     require(
-        frames == sorted(set(frames)) and 0 < len(frames) <= 30 and frames[0] >= 0, "采样位置无效"
+        type(frames) is list
+        and 0 < len(frames) <= 30
+        and all(type(f) is int and f >= 0 for f in frames)
+        and frames == sorted(set(frames)),
+        "采样位置无效",
     )
     expr = "+".join(f"eq(n\\,{f})" for f in frames)
     cols = min(5, len(frames))
     filters = (
-        f"select={expr},scale=336:596:force_original_aspect_ratio=decrease,"
-        f"pad=336:596:(ow-iw)/2:(oh-ih)/2,tile={cols}x{(len(frames) + cols - 1) // cols}:padding=4"
+        f"[{video_selector(stream_index)}]select={expr},scale=336:596:force_original_aspect_ratio=decrease,"
+        "pad=336:596:(ow-iw)/2:(oh-ih)/2,split[frames][tiles];"
+        f"[tiles]tile={cols}x{(len(frames) + cols - 1) // cols}:padding=4[sheet]"
     )
-    tool(
+    # tile pads a partial last row even when a requested source frame is absent.
+    # Count the selected pictures in the same decode, before padding the grid.
+    raw = tool(
         [
             "ffmpeg",
             "-v",
@@ -68,9 +92,17 @@ def sheet(path, source, frames):
             "-n",
             "-i",
             str(source),
-            "-an",
-            "-vf",
+            "-filter_complex",
             filters,
+            "-map",
+            "[frames]",
+            "-fps_mode",
+            "passthrough",
+            "-f",
+            "framecrc",
+            "-",
+            "-map",
+            "[sheet]",
             "-map_metadata",
             "-1",
             "-frames:v",
@@ -80,6 +112,7 @@ def sheet(path, source, frames):
             str(path),
         ]
     )
+    require(sum(line.startswith(b"0,") for line in raw.splitlines()) == len(frames), "采样缺帧")
     require(path.stat().st_size > 200, "抽帧失败")
 
 
@@ -155,10 +188,12 @@ def invoke(prompt, schema, samples):
         # The CLI accepts a subset of JSON Schema. Also enforce all constraints locally.
         (root / "schema.json").write_text(canonical(schema).replace(r"\\x", r"\\u00"))
         images = []
-        for i, (path, frames) in enumerate(samples):
+        for i, sample in enumerate(samples):
             image = root / f"sample-{i}.jpg"
-            sheet(image, path, frames)
+            sheet(image, sample.path, sample.frames, sample.stream_index)
             images.append(image)
+        for sample in samples:
+            sample.evidence()
         try:
             result = subprocess.run(
                 command(root, images),
@@ -179,7 +214,7 @@ def ask(path, role, brief, data, contract, samples=()):
     require(role in ("ai-director", "review"), "未知角色")
     skill = Path(__file__).resolve().parents[3] / "skills" / ("davinci-" + role) / "SKILL.md"
     text = skill.read_text()
-    evidence = [dict(source=fingerprint(p), frames=frames) for p, frames in samples]
+    evidence = [sample.evidence() for sample in samples]
     ticket = digest([role, text, brief, data, contract, evidence])[:20]
     schema = fields(ticket=string(ticket), result=contract)
     failure = path.with_suffix(".failed.json")

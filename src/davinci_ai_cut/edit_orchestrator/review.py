@@ -4,7 +4,7 @@ from .baseline import fingerprints, load, require
 from .director import spread
 from .driver import context
 from .intake import cli
-from .model import ask, fields, many, number, string
+from .model import Sample, ask, fields, many, number, string
 from .plan import segments
 from .revision import compare, objects, propose
 from .store import current, publish
@@ -88,9 +88,11 @@ def inspect(cut, tm, previous=None, ranges=(), *, evidence=None):
     data = dict(
         version=state["plan"], frames=frames, objects=targets, range=list(ranges), fps=str(tm.fps)
     )
-    samples = [(path, frames)]
+    samples = [Sample(path, frames, state["artifacts"]["after"])]
     if previous:
-        samples.append((previous / "after.mp4", frames))
+        samples.append(
+            Sample(previous / "after.mp4", frames, current(previous)["artifacts"]["after"])
+        )
     for attempt in range(3):
         try:
             result = ask(

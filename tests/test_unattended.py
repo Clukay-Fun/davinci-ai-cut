@@ -314,6 +314,7 @@ def test_repair_director_receives_object_intent_without_changing_blind_report(
         assert data["options"]["card-0"] == {"intent": "上下两问"}
         return dict(action="keep", target="keep", color="#FFFFFF", value=0, reason="保留对比")
 
+    monkeypatch.setattr(revision, "current", lambda _: {"artifacts": {"after": {"sha256": "hash"}}})
     monkeypatch.setattr(revision, "ask", decide)
     assert revision.propose(tmp_path, plan, report, {}, None) is None
     assert report["objects"] == {"card-0": {}}

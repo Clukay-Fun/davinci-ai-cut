@@ -220,7 +220,12 @@ def test_decoded_control_and_missing_effect(tmp_path):
         Fraction(3),
         Fraction(25),
         [(Fraction(1), Fraction(2))],
-        source={"display_width": 96, "display_height": 96, "audio_channels": 2},
+        source={
+            "display_width": 96,
+            "display_height": 96,
+            "audio_channels": 2,
+            "video_stream_index": 0,
+        },
     )
     src = tmp_path / "source.mp4"
 

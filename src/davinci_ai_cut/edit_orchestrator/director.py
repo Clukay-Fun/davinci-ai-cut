@@ -15,7 +15,7 @@ from davinci_ai_cut.visual_insert.cards import SCHEMA as CARDS
 from davinci_ai_cut.visual_insert.cards import quote
 
 from .baseline import load, require
-from .model import ask, fields, many, number, string
+from .model import Sample, ask, fields, many, number, string
 from .plan import _check, segments
 
 STYLE_REQUEST = deepcopy(STYLE)
@@ -189,8 +189,18 @@ def translate(answer, bundle, tm, config):
     return dict(intent=intent, degraded=degraded)
 
 
+def source_sample(folder, bundle, tm, data):
+    return Sample(
+        Path(bundle["video"]),
+        data["source_frames"],
+        load(folder / "admitted.json")["hashes"]["video"],
+        tm.source["video_stream_index"],
+    )
+
+
 def direct(folder, bundle, tm, config):
     data = material(bundle, tm, config)
+    sample = source_sample(folder, bundle, tm, data)
     error = ""
     for attempt in range(3):
         try:
@@ -200,7 +210,7 @@ def direct(folder, bundle, tm, config):
                 BRIEF,
                 data | dict(validation_error=error),
                 DIRECT,
-                [(Path(bundle["video"]), data["source_frames"])],
+                [sample],
             )
             result = translate(answer, bundle, tm, config)
             from .sequence import compose

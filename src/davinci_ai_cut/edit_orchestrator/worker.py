@@ -295,7 +295,7 @@ def run(root):
         selection = direct(root, bundle, tm, config)
         publish(path, selection)
     selection = load(path)
-    from .director import translate
+    from .director import source_sample, translate
 
     attempt = selection["attempt"]
     require(type(attempt) is int and 0 <= attempt < 3, "导演重试记录无效")
@@ -303,7 +303,7 @@ def run(root):
     require(
         trace["role"] == "ai-director"
         and trace["response"]["ticket"] == trace["ticket"]
-        and trace["evidence"][0]["source"] == load(root / "admitted.json")["hashes"]["video"]
+        and trace["evidence"] == [source_sample(root, bundle, tm, trace["data"]).evidence()]
         and selection
         == translate(trace["response"]["result"], bundle, tm, config) | dict(attempt=attempt),
         "导演版本冲突",

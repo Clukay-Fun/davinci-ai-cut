@@ -58,7 +58,7 @@ def compose(bundle, tm, run, baseline, intent, track=None):
             layers[0]["fill"] = color
     sample = frames(tm)
     if track is None:
-        track = locate(bundle["video"], sample)
+        track = locate(bundle["video"], sample, tm.source["video_stream_index"])
     require(set(track) == set(map(str, sample)), "人脸采样覆盖不一致")
     moves, skipped = plan_moves(plan["operations"], track, intent["moves"], tm)
     plan.update(

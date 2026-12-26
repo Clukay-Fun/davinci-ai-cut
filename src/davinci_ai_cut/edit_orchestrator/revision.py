@@ -6,8 +6,9 @@ from davinci_ai_cut.subtitle_style.evidence import ABOVE, _diff, _read
 from davinci_ai_cut.visual_insert.cards import luminance
 
 from .baseline import require
-from .model import ask, fields, number, string
+from .model import Sample, ask, fields, number, string
 from .plan import _check
+from .store import current
 
 PATCH = fields(
     target=string(r"[a-z0-9-]{1,64}"),
@@ -157,7 +158,7 @@ def propose(path, plan, report, bundle, tm):
         GUIDE,
         data,
         PATCH,
-        [(path / "after.mp4", report["frames"])],
+        [Sample(path / "after.mp4", report["frames"], current(path)["artifacts"]["after"])],
     )
     decision = apply(plan, patch, report["findings"])
     if decision:
