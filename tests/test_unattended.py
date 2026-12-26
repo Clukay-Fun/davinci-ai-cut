@@ -117,6 +117,24 @@ def test_isolated_turn_rejects_tools_extra_results_and_wrong_ticket(tmp_path, mo
     assert not (tmp_path / "critic.json").exists()
 
 
+def test_unpublished_queue_cannot_be_resumed(tmp_path, monkeypatch):
+    root = tmp_path / "new-job"
+    original = worker.publish
+
+    def fail_before_queue(path, value):
+        if path.name == "event-000001.json":
+            assert (path.parent / "job.json").is_file() and not root.exists()
+            raise InterruptedError
+        original(path, value)
+
+    with monkeypatch.context() as context, pytest.raises(InterruptedError):
+        context.setattr(worker, "publish", fail_before_queue)
+        worker.initialize(root, dict(retries=1))
+    assert not root.exists()
+    worker.initialize(root, dict(retries=1))
+    assert worker.status(root)["state"] == "queued" and len(worker.events(root)) == 1
+
+
 def test_config_and_supervisor_lock(tmp_path):
     root = tmp_path / "job"
     worker.initialize(root, dict(retries=1))
@@ -166,6 +184,58 @@ def test_no_action_on_unrelated_or_uncertain_state(tmp_path, monkeypatch, view):
     with pytest.raises(bridge.Waiting):
         worker.environment(tmp_path, tmp_path, None, dict(phase="bind", project="DAC_" + "0" * 32))
     assert calls == ["assess"]
+
+
+def test_submission_interrupted_before_first_record(tmp_path, bundle, monkeypatch):
+    from davinci_ai_cut.edit_orchestrator import store
+
+    root = tmp_path / "job"
+    worker.initialize(root, dict(retries=1))
+    path = root / "cut-0-0"
+
+    def interrupted(folder, state, event):
+        assert event == "accepted" and not path.exists()
+        assert load(folder / "inputs.json") == bundle
+        assert state["root"] == str(path)
+        raise InterruptedError
+
+    with monkeypatch.context() as context, pytest.raises(InterruptedError):
+        context.setattr(store, "save", interrupted)
+        store.submit(bundle, path)
+    assert not path.exists()
+    (pending,) = root.glob(".admitting-*")
+    snapshots = {p: p.read_bytes() for p in pending.iterdir()}
+    s = store.submit(bundle, path)
+    assert s == store.current(path) == store.submit(bundle, path)
+    assert store.records(path) == [path / "000001.json"]
+    assert len(snapshots) == 3 and all(p.read_bytes() == v for p, v in snapshots.items())
+
+    def gui(action, name):
+        assert action == "assess" and name == s["project"]
+        return "target"
+
+    monkeypatch.setattr(bridge, "invoke", gui)
+    with pytest.raises(ValueError, match="从未请求"):
+        worker.environment(root, path, None, s)
+    store.save(path, s, "create_intent")
+    worker.environment(root, path, None, s)
+
+
+def test_admission_never_replaces_competing_directory(tmp_path, bundle, monkeypatch):
+    from davinci_ai_cut.edit_orchestrator import store
+
+    path = tmp_path / "task"
+    save = store.save
+
+    def race(folder, state, event):
+        save(folder, state, event)
+        path.mkdir(mode=0o700)
+        (path / "existing").write_text("unrelated")
+
+    monkeypatch.setattr(store, "save", race)
+    with pytest.raises(ValueError, match="已被占用"):
+        store.submit(bundle, path)
+    assert (path / "existing").read_text() == "unrelated" and not store.records(path)
 
 
 def test_console_recovery_and_confirmation_never_repeat_import(tmp_path, bundle, monkeypatch):

@@ -6,7 +6,7 @@ import secrets
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, mkdtemp
 
 from .baseline import admit, canonical, digest, load, require
 from .plan import build
@@ -18,7 +18,11 @@ def publish(path, obj):
         f.flush()
         os.fsync(f.fileno())
         os.link(f.name, path)
-    fd = os.open(path.parent, os.O_RDONLY)
+    sync_directory(path.parent)
+
+
+def sync_directory(folder):
+    fd = os.open(folder, os.O_RDONLY)
     try:
         os.fsync(fd)
     finally:
@@ -33,6 +37,22 @@ def private(folder):
         and not folder.stat().st_mode & 0o077,
         "任务目录须为本人独占且无链接",
     )
+
+
+@contextmanager
+def admission(folder):
+    """Publish an initial job or cut in one rename. Retain interrupted staging."""
+    require(
+        folder.absolute() == folder.resolve() and not os.path.lexists(folder),
+        "必须指定无链接的全新目录",
+    )
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    pending = Path(mkdtemp(dir=folder.parent, prefix=".admitting-"))
+    private(pending)
+    yield pending
+    require(not os.path.lexists(folder), "任务目录已被占用")
+    pending.rename(folder)
+    sync_directory(folder.parent)
 
 
 @contextmanager
@@ -65,9 +85,13 @@ def save(folder, state, event, **data):
     state.update(updated)
 
 
-def current(folder):
+def records(folder):
     private(folder)
-    states = sorted(folder.glob("[0-9][0-9][0-9][0-9][0-9][0-9].json"))
+    return sorted(folder.glob("[0-9][0-9][0-9][0-9][0-9][0-9].json"))
+
+
+def current(folder):
+    states = records(folder)
     require(bool(states) and not states[-1].is_symlink(), "缺少可信任务记录")
     require(states[0].name == "000001.json" and not states[0].is_symlink(), "初始记录异常")
     initial, state = load(states[0]), load(states[-1])
@@ -117,11 +141,6 @@ def submit(bundle, folder, limit=2, saturation=0.35, *, captions=None, grade=Non
         return old
     run = secrets.token_hex(16)
     plan = make_plan(run)
-    folder.mkdir(mode=0o700, parents=True)
-    private(folder)
-    publish(folder / "inputs.json", bundle)
-    publish(folder / "fingerprints.json", hashes)
-    publish(folder / "edit-plan.json", plan)
     state = {
         "sequence": 0,
         "run": run,
@@ -137,5 +156,9 @@ def submit(bundle, folder, limit=2, saturation=0.35, *, captions=None, grade=Non
         "artifacts": {},
         "interventions": [],
     }
-    save(folder, state, "accepted")
+    with admission(folder) as pending:
+        publish(pending / "inputs.json", bundle)
+        publish(pending / "fingerprints.json", hashes)
+        publish(pending / "edit-plan.json", plan)
+        save(pending, state, "accepted")
     return state

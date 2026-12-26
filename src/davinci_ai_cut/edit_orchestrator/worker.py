@@ -12,7 +12,7 @@ from pathlib import Path
 from . import bridge, driver
 from .baseline import canonical, digest, load, require
 from .intake import options, prepare
-from .store import current, private, publish, submit, writer
+from .store import admission, current, private, publish, records, submit, writer
 
 
 def events(root):
@@ -22,6 +22,7 @@ def events(root):
 
 def status(root):
     journal = events(root)
+    require(journal, "任务缺少初始接管记录")
     latest = load(journal[-1])
     require(
         latest["serial"] == len(journal)
@@ -53,23 +54,21 @@ def record(root, state, **fields):
 
 
 def initialize(root, config):
-    require(root.absolute() == root.resolve() and not root.exists(), "必须指定无链接的全新目录")
-    root.mkdir(mode=0o700, parents=True)
-    private(root)
-    publish(root / "job.json", config)
-    started = datetime.now(UTC).isoformat()
-    publish(
-        root / "event-000001.json",
-        dict(
-            serial=1,
-            root=str(root),
-            config=digest(config),
-            job=secrets.token_hex(16),
-            state="queued",
-            started=started,
-            at=started,
-        ),
-    )
+    with admission(root) as pending:
+        publish(pending / "job.json", config)
+        started = datetime.now(UTC).isoformat()
+        publish(
+            pending / "event-000001.json",
+            dict(
+                serial=1,
+                root=str(root),
+                config=digest(config),
+                job=secrets.token_hex(16),
+                state="queued",
+                started=started,
+                at=started,
+            ),
+        )
 
 
 def launch(root):
@@ -184,7 +183,12 @@ def environment(root, path, previous, s):
     if view == "target":
         require(
             s["phase"] != "bind"
-            or any(load(p)["event"] == "create_intent" for p in path.glob("??????.json")),
+            or any(
+                not p.is_symlink()
+                and (entry := load(p))["event"] == "create_intent"
+                and all(entry[k] == s[k] for k in ("run", "project", "plan", "root"))
+                for p in records(path)
+            ),
             "从未请求创建的同名工程",
         )
         return
