@@ -1,6 +1,8 @@
 # davinci-ai-cut
 
-以用户文案为准的口播粗剪命令行工具，面向 DaVinci Resolve 免费版（仅通过 FCPXML、SRT 等文件导入对接，不依赖外部脚本接口和 Studio 功能）。
+V1 是以用户文案为准的口播粗剪命令行工具，面向 DaVinci Resolve 免费版（仅通过 FCPXML、SRT 等文件导入对接，不依赖外部脚本接口和 Studio 功能）。
+
+V2 已进入[阶段 B 开发](docs/v2/phase-b/README.md)，由 Astra 主导。本轮授权与下文默认分工的区别见 [V2 专项规则](AGENTS.md#v20-阶段-b-专项规则)。
 
 ## 模块状态
 
