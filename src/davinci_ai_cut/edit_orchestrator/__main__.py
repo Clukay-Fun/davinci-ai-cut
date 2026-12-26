@@ -17,6 +17,11 @@ def configure_parser(parser):
     auto.add_argument("--inputs", type=Path, help="已校验的 V1 清单")
     auto.add_argument("--video", type=Path)
     auto.add_argument("--script", type=Path, help="拍摄原文")
+    auto.add_argument(
+        "--script-origin",
+        choices=("original", "reference"),
+        help="文案来源，SRT 默认参考稿，其他文本默认拍摄原文",
+    )
     auto.add_argument("--model-dir", type=Path)
     auto.add_argument("--assets", type=Path, help="本机授权素材库 JSON")
     auto.add_argument("--preferences", default="", help="仅填写可交给导演的风格要求")

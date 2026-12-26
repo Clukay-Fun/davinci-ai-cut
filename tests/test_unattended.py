@@ -35,6 +35,61 @@ def test_uncached_cli_reuses_local_transcription_and_rechecks_text(tmp_path, bun
         intake.prepare(root, config)
 
 
+def test_repair_incomplete_outputs_before_admission_only(tmp_path, bundle, monkeypatch):
+    config = dict(inputs=None, video=bundle["video"], script=bundle["srt"], model_dir=None)
+    config["snapshot"] = intake.snapshot(config)
+    root = tmp_path / "input"
+    cache = root / "v1"
+    cache.mkdir(mode=0o700, parents=True)
+    shutil.copyfile(bundle["transcript"], cache / "transcript.json")
+    result, _ = intake.prepare(root, config)
+    assert result["script_origin"] == "reference"
+    saved = load(root / "admitted.json")
+    (root / "admitted.json").rename(root / "prior.json")
+    xml, report = Path(result["fcpxml"]), Path(result["alignment"])
+    retained = [(p, p.stat().st_ino, p.read_bytes()) for p in (xml, report)]
+    for key in ("timeline", "srt"):
+        Path(result[key]).rename(root / key)
+    seen = []
+    original = intake.cli
+
+    def traced(name, *args, **kwargs):
+        seen.append(name)
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(intake, "cli", traced)
+    assert intake.prepare(root, config)[0] == result
+    assert load(root / "admitted.json") == saved
+    assert [(p, p.stat().st_ino, p.read_bytes()) for p in (xml, report)] == retained
+    Path(result["transcript"]).rename(root / "no_longer_in_cache")
+    with pytest.raises(ValueError, match="transcript"):
+        intake.prepare(root, config)
+    assert seen == ["fcpxml-builder", "subtitle-align"]
+
+
+def test_pair_conflict_does_not_publish_missing_partner(tmp_path, bundle):
+    xml, tm = tmp_path / "existing.fcpxml", tmp_path / "missing.json"
+    xml.write_bytes(b"different")
+    with pytest.raises(ValueError, match="中断前"):
+        intake.paired(
+            "fcpxml-builder", (bundle["video"], "--silence-report", bundle["silence"]), xml, tm
+        )
+    assert xml.read_bytes() == b"different" and not tm.exists()
+
+
+def test_no_cues_keeps_only_the_matching_diagnostic(tmp_path, monkeypatch):
+    srt, report = tmp_path / "missing.srt", tmp_path / "alignment.json"
+    report.write_text("empty")
+
+    def empty(*args, **kwargs):
+        args[-1].write_text("empty")
+        return 2
+
+    monkeypatch.setattr(intake, "cli", empty)
+    intake.paired("subtitle-align", (), srt, report)
+    assert report.read_text() == "empty" and not srt.exists()
+
+
 def test_isolated_turn_rejects_tools_extra_results_and_wrong_ticket(tmp_path, monkeypatch):
     monkeypatch.setattr(model.shutil, "which", lambda _: "/bin/codex")
     args = model.command(tmp_path, [])
