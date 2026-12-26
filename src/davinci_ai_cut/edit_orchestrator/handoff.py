@@ -2,11 +2,50 @@
 
 from pathlib import Path
 
+from davinci_ai_cut.common.time_math import format_fraction
+
 from .baseline import fingerprint, load, require
 from .store import current, publish
 
 
-def audit(root, result):
+def listening_points(tm, frames, cues):
+    """Pair every join with both source positions. PCM length cannot certify the last word."""
+    require(type(frames) is int and frames > 0, "缺少已解码帧数")
+    end = frames / tm.fps
+    remainder = tm.edited_duration - end
+    require(0 <= remainder < 1 / tm.fps, "成片画面与映射尾端相差至少一帧或超出映射")
+    positions = {0, round(1000 * (frames - 1) / tm.fps)}
+    positions.update(c["start_ms"] for c in cues if any(ch.isdigit() for ch in c["script"]))
+    if cues:
+        positions.add(cues[-1]["start_ms"])
+    joins = []
+    for left, right in zip(tm.kept_segments[:-1], tm.kept_segments[1:], strict=True):
+        point = right.timeline_start
+        require(left.timeline_end == point and point < end, "剪口与成片不一致")
+        positions.add(round(1000 * point))
+        joins.append(
+            dict(
+                frame=int(point * tm.fps),
+                timeline=format_fraction(point),
+                source_before_end=format_fraction(left.source_end),
+                source_after_start=format_fraction(right.source_start),
+            )
+        )
+    return dict(
+        listen_at_ms=sorted(positions),
+        listening_map=dict(
+            joins=joins,
+            fps=format_fraction(tm.fps),
+            picture_end=format_fraction(end),
+            mapped_end=format_fraction(tm.edited_duration),
+            partial_tail=format_fraction(remainder),
+            source_end=format_fraction(tm.kept_segments[-1].source_end),
+            status="pending",
+        ),
+    )
+
+
+def execution_index(root, result, tm):
     folder = root / result["cut"]
     state = current(folder)
     plan = load(folder / "edit-plan.json")
@@ -25,7 +64,7 @@ def audit(root, result):
         video["source"]["source_file_sha256"] == state["artifacts"]["after"]["sha256"],
         "检查版本与最终画面不符",
     )
-    index = dict(
+    return dict(
         job=events[0]["job"],
         started=events[0]["started"],
         project=state["project"],
@@ -70,18 +109,16 @@ def audit(root, result):
             if e["state"] in ("waiting", "worker_interrupted", "isolated", "degraded")
         ],
         missing_audio_review=True,
-        listen_at_ms=sorted(
-            {
-                0,
-                *[c["start_ms"] for c in cues if any(ch.isdigit() for ch in c["script"])],
-                cues[-1]["start_ms"],
-            }
-        ),
+        **listening_points(tm, state["proof"]["frames"], cues),
         coverage=video["checks"],
         issues=video["issues"],
         review_samples=result["review"]["frames"],
         missing_acceptance=["用户听审", "关闭发起聊天的独立验收", "成片可用性"],
     )
+
+
+def audit(root, result, tm):
+    index = execution_index(root, result, tm)
     dest = root / "execution.json"
     if not dest.exists():
         publish(dest, index)
@@ -89,7 +126,9 @@ def audit(root, result):
     require(
         saved["version"] == index["version"]
         and saved["media"] == index["media"]
-        and saved["job"] == index["job"],
+        and saved["job"] == index["job"]
+        and saved.get("listen_at_ms") == index["listen_at_ms"]
+        and saved.get("listening_map") == index["listening_map"],
         "执行证据不符",
     )
     return dest

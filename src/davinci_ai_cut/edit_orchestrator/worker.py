@@ -342,7 +342,7 @@ def run(root):
     result = finish(root, first, bundle, tm, selection, config["retries"], execute, record)
     from .handoff import audit
 
-    audit(root, result)
+    audit(root, result, tm)
     report = root / "delivery.json"
     if not report.exists():
         publish(report, result)
