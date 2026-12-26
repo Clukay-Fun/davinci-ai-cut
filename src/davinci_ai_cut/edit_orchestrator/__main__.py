@@ -16,6 +16,7 @@ def configure_parser(parser):
     start = commands.add_parser("submit", help="核验 V1 输入并持久化安全控制任务")
     start.add_argument("--inputs", type=Path, required=True)
     start.add_argument("--saturation", type=float, default=0.35)
+    start.add_argument("--sequence", type=Path, help="按联合计划构图并排版字幕")
     start.add_argument("--grade", type=Path, help="按模块 09 计划调色并重开旁路")
     start.add_argument("--captions", type=Path, help="用模块 12 样式生成原生字幕和重开对照")
     start.add_argument("--retries", type=int, default=2)
@@ -95,6 +96,7 @@ def run_command(args: argparse.Namespace):
                     folder,
                     args.retries,
                     args.saturation,
+                    sequence=load(args.sequence) if args.sequence else None,
                     grade=load(args.grade) if args.grade else None,
                     captions=load(args.captions) if args.captions else None,
                 )

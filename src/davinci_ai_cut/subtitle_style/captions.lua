@@ -5,6 +5,7 @@ local function captions(timeline)
     local create=q.step=="apply"
     local change=q.step=="bypass"
     local prefix="Caption"..q.run:sub(1,8)
+    out.moves=0
     out.captions=0
     out.layers=0
     out.revised=q.revised
@@ -18,7 +19,7 @@ local function captions(timeline)
     local function color(tool,hex)
         tool.Red1,tool.Green1,tool.Blue1=rgb(hex)
     end
-    local function segment(i,rows)
+    local function segment(i,rows,moves)
         local item=clips[i]
         local span=q.spans[i]
         if q.importDir and item:GetFusionCompCount()==0 then
@@ -36,7 +37,7 @@ local function captions(timeline)
         if activate then
             check(resolve:OpenPage("edit"),"select_edit")
             local rate=math.floor(tonumber(q.rate)+0.5)
-            local f=timeline:GetStartFrame()+rows[1].start
+            local f=timeline:GetStartFrame()+(rows[1] and rows[1].start or span[1])
             local s=math.floor(f/rate)
             local tc=string.format("%02d:%02d:%02d:%02d",math.floor(s/3600),math.floor(s/60)%60,s%60,f%rate)
             check(timeline:SetCurrentTimecode(tc) and identity(timeline:GetCurrentVideoItem())==identity(item),"select_clip")
@@ -79,6 +80,10 @@ local function captions(timeline)
                 spline(n,"Blend",{[a-1]=0,[a]=1,[b-1]=1,[b]=0})
                 col=col+2
                 chain=n
+            end
+            for _,m in ipairs(moves) do
+                chain=moveLayer(m,node,comp,chain,offset,spline)
+                col=col+2
             end
             for _,row in ipairs(rows) do
                 if style.plate>0 then
@@ -142,6 +147,9 @@ local function captions(timeline)
             comp=item:GetFusionCompByIndex(1)
         end
         local chain="MediaIn1"
+        for _,m in ipairs(moves) do
+            chain=moveLayer(m,nil,comp,chain,offset)
+        end
         local function source(n) return n:GetConnectedOutput():GetTool().Name end
         local function gate(id,fg,a,b)
             local m=check(comp:FindTool(id.."Gate"),"missing_gate")
@@ -199,6 +207,10 @@ local function captions(timeline)
         for _,r in ipairs(q.captions) do
             if r.segment==i-1 then table.insert(rows,r) end
         end
-        if #rows>0 then segment(i,rows) else check(clips[i]:GetFusionCompCount()==0,"foreign_layer") end
+        local moves={}
+        for _,m in ipairs(q.moves or {}) do
+            if m.segment==i-1 then table.insert(moves,m) end
+        end
+        if #rows>0 or #moves>0 then segment(i,rows,moves) else check(clips[i]:GetFusionCompCount()==0,"foreign_layer") end
     end
 end

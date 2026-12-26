@@ -113,7 +113,7 @@ def compare(a, b, plan, frames, *, revision=False):
                     x0, y0, x1, y1 = active[f][0][1]
                     halo = (max(0, x0 - 3), max(0, y0 - 3), min(W, x1 + 3), min(H, y1 + 3))
                     maximum = max(maximum, sum(frame.translate(ABOVE)) - _count(frame, halo))
-            else:
+            elif revision or not any(m["start"] < f < m["end"] - 1 for m in plan.get("moves", ())):
                 maximum = max(maximum, sum(frame.translate(ABOVE)))
                 control += 1
         require(not pipe.read(1), "额外渲染帧")

@@ -150,6 +150,7 @@ local function render(p,t)
     out.render=status
     check(status=="Complete" or status=="Ready" or status=="Rendering","render_failed")
 end
+--@moves
 --@captions
 --@colors
 local function run()
