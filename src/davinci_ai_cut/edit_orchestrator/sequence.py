@@ -21,6 +21,7 @@ def compose(bundle, tm, run, baseline, intent, track=None):
             "cards",
             "images",
             "replace_image",
+            "motion",
         }
         and "revision" not in intent["style"],
         "不支持的联合计划",
@@ -61,6 +62,15 @@ def compose(bundle, tm, run, baseline, intent, track=None):
         items, omitted = cards(plan, tm)
         plan.update(schema_version="2.5", cards=items)
         skipped.extend(omitted)
+    if "motion" in intent:
+        from davinci_ai_cut.motion_effects.plan import build as motion
+
+        require(
+            "replace_image" not in intent and "test_portrait" not in intent, "动效与单项复验冲突"
+        )
+        effects, omitted = motion(plan, tm)
+        plan.update(schema_version="2.6", motion=effects)
+        skipped.extend(omitted)
     return plan
 
 
@@ -73,6 +83,11 @@ def validate_sequence(plan, bundle, tm, run, baseline):
 def enrich(q, plan):
     q["moves"] = [{k: m[k] for k in ("start", "segment", "pivot", "keys")} for m in plan["moves"]]
 
+    if plan.get("motion"):
+        q["motion"] = [
+            {k: v[k] for k in ("segment", "kind", "start", "end", "keys", "width", "color")}
+            for v in plan["motion"]
+        ]
     if plan.get("portrait"):
         q["portraits"] = [
             {k: o[k] for k in ("start", "end", "segment", "kind", "width", "height", "mix", "keys")}
@@ -86,6 +101,8 @@ def enrich(q, plan):
 
 
 def readback(q, r):
+    if "motion" in q:
+        require(int(r["motion"]) == len(q["motion"]), "动效回读缺失")
     if "cards" in q:
         require(int(r["cards"]) == len(q["cards"]), "图卡回读缺失")
     if "images" in q:
@@ -104,6 +121,10 @@ def preview(folder, tm, plan):
     from davinci_ai_cut.subtitle_style.evidence import preview as caption_preview
 
     proof = caption_preview(folder, tm, plan)
+    if plan.get("motion"):
+        from davinci_ai_cut.motion_effects.check import measure
+
+        proof["motion"] = measure(folder, plan["motion"], proof["frames"])
     if plan.get("cards"):
         from davinci_ai_cut.visual_insert.check import visible
 

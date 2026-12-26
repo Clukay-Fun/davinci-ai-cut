@@ -5,6 +5,7 @@ local function captions(timeline)
     local create=q.step=="apply"
     local change=q.step=="bypass"
     local prefix="Caption"..q.run:sub(1,8)
+    out.motion=0
     out.cards=0
     out.portraits=0
     out.moves=0
@@ -98,6 +99,12 @@ local function captions(timeline)
                     col=col+4
                 end
             end
+            for _,m in ipairs(q.motion or {}) do
+                if m.segment==i-1 then
+                    chain=motionLayer(m,node,comp,chain,offset,spline)
+                    col=col+3
+                end
+            end
             for _,row in ipairs(rows) do
                 if style.plate>0 then
                     local id=name(row,0)
@@ -169,6 +176,9 @@ local function captions(timeline)
         for _,m in ipairs(q.cards or {}) do
             if m.segment==i-1 then chain=cardLayer(m,nil,comp,chain,offset) end
         end
+        for _,m in ipairs(q.motion or {}) do
+            if m.segment==i-1 then chain=motionLayer(m,nil,comp,chain,offset) end
+        end
         local function source(n) return n:GetConnectedOutput():GetTool().Name end
         local function gate(id,fg,a,b)
             local m=check(comp:FindTool(id.."Gate"),"missing_gate")
@@ -234,6 +244,8 @@ local function captions(timeline)
         for _,m in ipairs(q.portraits or {}) do
             if m.segment==i-1 then table.insert(portraits,m) end
         end
-        if #rows>0 or #moves>0 or #portraits>0 then segment(i,rows,moves,portraits) else check(clips[i]:GetFusionCompCount()==0,"foreign_layer") end
+        local animated=false
+        for _,m in ipairs(q.motion or {}) do if m.segment==i-1 then animated=true end end
+        if animated or #rows>0 or #moves>0 or #portraits>0 then segment(i,rows,moves,portraits) else check(clips[i]:GetFusionCompCount()==0,"foreign_layer") end
     end
 end

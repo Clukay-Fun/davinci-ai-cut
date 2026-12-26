@@ -154,6 +154,7 @@ local function render(p,t)
 end
 --@moves
 --@portraits
+--@motion
 --@cards
 --@captions
 --@colors
