@@ -1,0 +1,308 @@
+"""Durable 16-A state machine. Persist the intent before every external write."""
+
+import math
+import secrets
+from datetime import UTC, datetime
+from pathlib import Path
+
+from davinci_ai_cut.common.errors import DavinciAiCutError
+from davinci_ai_cut.fcpxml_builder import TimelineMap
+
+from . import bridge
+from .baseline import digest, fingerprint, fingerprints, load, require, stage
+from .plan import segments, validate
+from .store import current, save, writer
+
+STEPS = (
+    "bind",
+    "prepare",
+    "before",
+    "checkpoint",
+    "duplicate",
+    "apply",
+    "after",
+    "backup",
+    "restore",
+    "rebind",
+    "bypass",
+    "restored",
+    "verify",
+)
+RENDERS = ("before", "after", "restored")
+BACKUPS = ("checkpoint", "backup")
+
+
+def context(folder, state):
+    bundle = load(folder / "inputs.json")
+    hashes = fingerprints(bundle)
+    require(
+        hashes == load(folder / "fingerprints.json")
+        and digest([bundle, hashes]) == state["baseline"],
+        "输入指纹或路径已改变，停止",
+    )
+    plan = load(folder / "edit-plan.json")
+    require(digest(plan) == state["plan"], "计划被更改")
+    tm = TimelineMap.from_dict(load(Path(bundle["timeline"])))
+    action = validate(plan, state["run"], state["baseline"], tm)
+    require(state["project"] == "DAC_" + state["run"], "任务工程名冲突")
+    for name, identity in state["artifacts"].items():
+        require(
+            name in (*BACKUPS, *RENDERS) and fingerprint(output(folder, name)) == identity,
+            "已验证产物被替换",
+        )
+    return stage(folder, bundle, hashes), tm, action
+
+
+def output(folder, step):
+    return folder / (step + (".drp" if step in BACKUPS else ".mp4"))
+
+
+def verify_drp(path, q):
+    import re
+    from zipfile import BadZipFile, ZipFile
+
+    require(not path.is_symlink() and path.is_file(), "DRP 缺失或链接不安全")
+    try:
+        with ZipFile(path) as z:
+            require(z.testzip() is None, "DRP 损坏")
+            doc = z.read("project.xml")
+            root = re.search(rb'^<SM_Project DbId="([^"]+)">', doc[:512], re.MULTILINE)
+            require(
+                root
+                and root[1].decode() == q["uid"]
+                and q["timeline"].encode() in doc
+                and q["run"].encode() in doc
+                and any(x.startswith("SeqContainer/") for x in z.namelist()),
+                "DRP 与当前工程或时间线不符",
+            )
+    except (BadZipFile, KeyError) as exc:
+        raise ValueError("DRP 无法读取") from exc
+
+
+def request_for(folder, state, bundle, tm, op):
+    step = state["phase"]
+    receipts = state["receipts"]
+    restore = state["project"] + "_restore"
+    restored = step in ("rebind", "bypass", "restored")
+    base = step in ("prepare", "before", "checkpoint")
+    assigned = "rebind" if restored else "bind"
+    project = restore if restored else state["project"]
+    q = dict(
+        run=state["run"],
+        project=project,
+        plan=state["plan"],
+        operation=op["id"],
+        revision=1,
+        request=secrets.token_hex(16),
+        step=step,
+        restore=restore,
+        base="Source",
+        copy="Edit",
+        active="Source" if base else "Edit",
+        count=1 if base else 2,
+        index=op["segment"] + 1,
+        spans=segments(tm),
+        rate=f"{float(tm.fps):.3f}".rstrip("0").rstrip("."),
+        width=tm.source["display_width"],
+        height=tm.source["display_height"],
+        video=bundle["video"],
+        xml=bundle["fcpxml"],
+        stamp=state["run"] + "-" + state["plan"],
+        saturation=op["saturation"],
+        label="DAC_" + state["run"][:12],
+        enabled=step not in ("bypass", "restored"),
+        reconcile=state["attempt"] > 0,
+        graded=step in ("apply", "after", "backup", "restore", "rebind", "bypass", "restored"),
+    )
+    if state["status"] == "inflight":
+        q["reconcile"] = True
+    if step != "bind":
+        bind = receipts.get(assigned, receipts["bind"])
+        q.update(library=bind["library"], folder=bind["folder"])
+        q["old" if step == "rebind" else "uid"] = bind["project"]
+    if step not in ("bind", "prepare"):
+        parent = receipts["prepare"]
+        q["balance"] = parent["balance"]
+        if step == "duplicate":
+            q.update(
+                parent=parent["timeline"],
+                parentObjects=parent["objects"],
+                parentOrigin=int(parent["origin"]),
+            )
+        elif step != "rebind":
+            previous = parent if base else receipts["rebind" if restored else "duplicate"]
+            q.update(
+                timeline=previous["timeline"],
+                objects=previous["objects"],
+                origin=int(previous["origin"]),
+                initialLabel=previous["label"],
+            )
+    if step in RENDERS:
+        path = output(folder, step)
+        require(not path.is_symlink(), "不允许渲染到链接")
+        q.update(directory=str(folder), filename=step, exists=path.exists())
+        if state.get("job"):
+            q["job"] = state["job"]
+    if step in BACKUPS or step == "restore":
+        path = output(folder, "backup" if step == "restore" else step)
+        if step != "restore":
+            require(not path.is_symlink(), "备份路径包含链接")
+            if path.exists():
+                require(
+                    state["attempt"] > 0 or state["status"] == "inflight",
+                    "备份目标已存在，禁止覆盖",
+                )
+                verify_drp(path, q)
+                q["reuse"] = True
+        q["drp"] = str(path)
+    return q
+
+
+def check_receipt(q, r):
+    require(all(r.get(key) == str(q[key]) for key in bridge.KEYS), "回执身份错误")
+    require(r["status"] == "ok", r.get("error", "执行失败"))
+    require(r.get("project") and r.get("library") and "folder" in r, "缺少工程身份")
+    if "uid" in q:
+        require(
+            (r["project"], r["library"], r["folder"]) == (q["uid"], q["library"], q["folder"]),
+            "工程已切换",
+        )
+    step = q["step"]
+    if step == "bind":
+        return
+    if step == "rebind":
+        require(
+            r["project"] != q["old"]
+            and r["library"] == q["library"]
+            and r["folder"] == q["folder"],
+            "未另名恢复",
+        )
+    require(
+        r.get("timeline")
+        and r.get("target")
+        and r["target"] in r["objects"].split(",")
+        and int(r["frames"]) == q["spans"][-1][1],
+        "缺少对象或帧回读",
+    )
+    ids = r["objects"].split(",")
+    require(
+        len(ids) == 4 * len(q["spans"])
+        and ids[2 * (q["index"] - 1)] == r["target"]
+        and len(set(ids[::2])) == 2 * len(q["spans"])
+        and len(set(ids[1::2])) == 1,
+        "目标、音视频对象或媒体身份异常",
+    )
+    if "timeline" in q:
+        require(
+            (r["timeline"], r["objects"], int(r["origin"]))
+            == (q["timeline"], q["objects"], q["origin"]),
+            "对象已改变",
+        )
+    if step == "duplicate":
+        require(
+            r["timeline"] != q["parent"] and int(r["origin"]) == q["parentOrigin"], "副本不独立"
+        )
+    require(
+        r.get("balance")
+        and r.get("balance") == q.get("balance", r["balance"])
+        and r.get("enabled") == str(q["enabled"]).lower()
+        and math.isclose(
+            float(r["saturation"]), q["saturation"] if q["graded"] else 1, abs_tol=0.0001
+        ),
+        "调色参数回读不符",
+    )
+    if q["graded"]:
+        require(r.get("label") == q["label"], "调色节点标签不符")
+    if step in RENDERS:
+        require(
+            r.get("job")
+            and r["job"] == q.get("job", r["job"])
+            and r["render"] in ("Ready", "Rendering", "Complete"),
+            "渲染作业回读不符",
+        )
+    if step in BACKUPS:
+        require(r.get("exported") == "true", "备份未确认")
+    if step == "restore":
+        require(r.get("imported") == q["restore"], "恢复未确认")
+
+
+def record_intervention(folder, action, reason):
+    with writer():
+        s = current(folder)
+        require(action.strip() and reason.strip(), "请记录操作与原因")
+        entry = dict(
+            phase=s["phase"], at=datetime.now(UTC).isoformat(), action=action, reason=reason
+        )
+        save(folder, s, "manual", interventions=[*s["interventions"], entry])
+        return s
+
+
+def advance(folder, send=bridge.call):
+    with writer():
+        state = current(folder)
+        step = state["phase"]
+        require(state["status"] != "stopped", "达到停止条件，请检查任务记录")
+        response = {}
+        try:
+            ctx = context(folder, state)
+            if step == "done":
+                require(state["status"] == "verified" and state.get("proof"), "完成状态异常")
+                return state
+            require(step in STEPS, "未知执行阶段")
+            if step == "verify":
+                from .verify import verify
+
+                proof = verify(folder, *ctx)
+                context(folder, state)
+                save(folder, state, "decoded", phase="done", status="verified", proof=proof)
+                return state
+            q = request_for(folder, state, *ctx)
+            save(folder, state, "intent", status="inflight", request=q["request"], error="")
+            response = send(q)
+            if (
+                response.get("error") == "poll_active_job"
+                and state.get("job")
+                and state["job"] == response.get("job")
+                and step in RENDERS
+            ):
+                save(folder, state, "poll", status="rendering")
+                return state
+            if response.get("error") == "busy":
+                raise bridge.Waiting("Resolve 正在渲染")
+            check_receipt(q, response)
+            if step in RENDERS and response["render"] != "Complete":
+                save(folder, state, "poll", status="rendering", job=response["job"])
+                return state
+            artifacts = state["artifacts"].copy()
+            if step in (*BACKUPS, *RENDERS):
+                if step in BACKUPS:
+                    verify_drp(output(folder, step), q)
+                item = fingerprint(output(folder, step))
+                require(item["size"] > 0, "产物为空")
+                artifacts[step] = item
+            save(
+                folder,
+                state,
+                "confirmed",
+                receipts={**state["receipts"], step: response},
+                status="ready",
+                phase=STEPS[STEPS.index(step) + 1],
+                attempt=0,
+                job=None,
+                artifacts=artifacts,
+                partial={},
+            )
+        except bridge.Waiting as exc:
+            save(folder, state, "wait", status="waiting", error=str(exc))
+        except (ValueError, OSError, KeyError, TypeError, OverflowError, DavinciAiCutError) as exc:
+            n = state["attempt"] + 1
+            save(
+                folder,
+                state,
+                "failed",
+                attempt=n,
+                status="stopped" if step == "done" or n > state["limit"] else "retry",
+                error=str(exc),
+                partial=response,
+            )
+        return state
