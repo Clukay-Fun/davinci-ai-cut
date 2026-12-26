@@ -334,6 +334,12 @@ if args[1] == "call" {
     program = program.replacingOccurrences(
       of: "--@motion", with: try String(contentsOf: file, encoding: .utf8))
   }
+  if q["sound"] != nil {
+    let file = src.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(
+      "audio_mix/native.lua")
+    program = program.replacingOccurrences(
+      of: "--@sound", with: try String(contentsOf: file, encoding: .utf8))
+  }
   if q["colors"] != nil {
     let file = src.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(
       "color_grade/native.lua")

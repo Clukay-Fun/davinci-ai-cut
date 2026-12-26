@@ -22,6 +22,7 @@ def compose(bundle, tm, run, baseline, intent, track=None):
             "images",
             "replace_image",
             "motion",
+            "sound",
         }
         and "revision" not in intent["style"],
         "不支持的联合计划",
@@ -71,6 +72,11 @@ def compose(bundle, tm, run, baseline, intent, track=None):
         effects, omitted = motion(plan, tm)
         plan.update(schema_version="2.6", motion=effects)
         skipped.extend(omitted)
+    if "sound" in intent:
+        from davinci_ai_cut.audio_mix.plan import spec
+
+        require(not {"replace_image", "test_portrait"} & set(intent), "声音与单项复验冲突")
+        plan.update(schema_version="2.7", sound=spec(intent["sound"], plan["operations"], tm))
     return plan
 
 
@@ -101,6 +107,14 @@ def enrich(q, plan):
 
 
 def readback(q, r):
+    if "sound" in q:
+        identities = r["audio"].split(",")
+        require(
+            len(identities) == 2 * len(q["sound"])
+            and len(set(identities[::2])) == len(q["sound"])
+            and r["audio"] == q.get("audioIdentity", r["audio"]),
+            "声音片段身份异常",
+        )
     if "motion" in q:
         require(int(r["motion"]) == len(q["motion"]), "动效回读缺失")
     if "cards" in q:
@@ -121,6 +135,10 @@ def preview(folder, tm, plan):
     from davinci_ai_cut.subtitle_style.evidence import preview as caption_preview
 
     proof = caption_preview(folder, tm, plan)
+    if plan.get("sound"):
+        from davinci_ai_cut.audio_mix.check import compare
+
+        proof["mix"] = compare(folder, tm, plan, proof["frames"])
     if plan.get("motion"):
         from davinci_ai_cut.motion_effects.check import measure
 

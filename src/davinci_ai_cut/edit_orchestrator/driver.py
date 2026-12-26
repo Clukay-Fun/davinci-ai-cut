@@ -23,6 +23,8 @@ STEPS = (
     "apply",
     "materialize",
     "after",
+    "mix",
+    "mixed",
     "backup",
     "restore",
     "rebind",
@@ -30,7 +32,7 @@ STEPS = (
     "restored",
     "verify",
 )
-RENDERS = ("before", "after", "restored")
+RENDERS = ("before", "after", "mixed", "restored")
 BACKUPS = ("checkpoint", "backup")
 
 
@@ -45,7 +47,7 @@ def context(folder, state):
     plan = load(folder / "edit-plan.json")
     require(digest(plan) == state["plan"], "计划被更改")
     tm = TimelineMap.from_dict(load(Path(bundle["timeline"])))
-    if plan.get("schema_version") in ("2.3", "2.4", "2.5", "2.6"):
+    if plan.get("schema_version") in ("2.3", "2.4", "2.5", "2.6", "2.7"):
         from .sequence import validate_sequence
 
         action = validate_sequence(plan, bundle, tm, state["run"], state["baseline"])
@@ -106,7 +108,7 @@ def request_for(folder, state, bundle, tm, op):
     base = step in ("prepare", "before", "checkpoint")
     assigned = "rebind" if restored else "bind"
     project = restore if restored else state["project"]
-    composite = op.get("schema_version") in ("2.3", "2.4", "2.5", "2.6")
+    composite = op.get("schema_version") in ("2.3", "2.4", "2.5", "2.6", "2.7")
     captions = op.get("schema_version") == "2.1" or composite
     color = op.get("schema_version") == "2.2"
     control = op["operations"][0] if captions or color else op
@@ -141,7 +143,8 @@ def request_for(folder, state, bundle, tm, op):
         label="DAC_" + state["run"][:12],
         enabled=step not in ("bypass", "restored"),
         reconcile=state["attempt"] > 0,
-        graded=step in ("apply", "after", "backup", "restore", "rebind", "bypass", "restored"),
+        graded=step
+        in ("apply", "after", "mix", "mixed", "backup", "restore", "rebind", "bypass", "restored"),
     )
     if color and q["graded"]:
         q["colors"] = [
@@ -174,6 +177,10 @@ def request_for(folder, state, bundle, tm, op):
                 from .sequence import enrich
 
                 enrich(q, op)
+                if op.get("sound") and step in ("mix", "mixed", "backup"):
+                    from davinci_ai_cut.audio_mix.stage import attach
+
+                    attach(q, folder, state, tm, op)
                 if op.get("cards"):
                     from davinci_ai_cut.visual_insert.cards import bundle_cards
 
@@ -371,10 +378,10 @@ def advance(folder, send=bridge.call):
                 return state
             if (
                 step == "backup"
-                and ctx[-1].get("schema_version") in ("2.1", "2.3", "2.4", "2.5", "2.6")
+                and ctx[-1].get("schema_version") in ("2.1", "2.3", "2.4", "2.5", "2.6", "2.7")
                 and "preview" not in state
             ):
-                if ctx[-1]["schema_version"] in ("2.3", "2.4", "2.5", "2.6"):
+                if ctx[-1]["schema_version"] in ("2.3", "2.4", "2.5", "2.6", "2.7"):
                     from .sequence import preview
                 else:
                     from davinci_ai_cut.subtitle_style.evidence import preview
@@ -441,6 +448,8 @@ def advance(folder, send=bridge.call):
                     proof={**state["preview"], "reopen": "not_tested"},
                 )
                 return state
+            if step == "after" and not ctx[-1].get("sound"):
+                next_step = "backup"
             if step == "apply" and "captions" not in q:
                 next_step = "after"
             save(
@@ -490,7 +499,13 @@ def authorize_switch(folder, send=bridge.call):
         rejected or (old["phase"] == "done" and old["status"] == "verified" and old.get("proof")),
         "前任务尚未完成",
     )
-    last = "restored" if "restored" in old["receipts"] else "after"
+    last = (
+        "restored"
+        if "restored" in old["receipts"]
+        else "mixed"
+        if "mixed" in old["receipts"]
+        else "after"
+    )
     q = request_for(folder, old | {"phase": last}, *context(folder, old))
     q["step"] = "inspect"
     for key in ("filename", "directory", "exists", "job"):

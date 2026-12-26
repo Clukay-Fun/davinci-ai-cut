@@ -28,7 +28,7 @@ local function snapshot(t)
     for _, kind in ipairs({"video","audio"}) do
         local extra=kind=="video" and q.images and t:GetName()=="Preview"
         local count=t:GetTrackCount(kind)
-        check((count==1 or (extra and count==2)) and t:GetIsTrackEnabled(kind,1), "tracks")
+        check((count==1 or (extra and count==2) or (kind=="audio" and q.sound and count>=2 and count<=q.sound[#q.sound].track)) and t:GetIsTrackEnabled(kind,1), "tracks")
         local items = t:GetItemListInTrack(kind,1)
         check(#items==#q.spans, "clip_count")
         for i, item in ipairs(items) do
@@ -156,6 +156,7 @@ end
 --@portraits
 --@motion
 --@cards
+--@sound
 --@captions
 --@colors
 local function run()
@@ -236,9 +237,10 @@ local function run()
     if q.captions then captions(t) end
     if q.colors then colors(t) end
     if q.images then images(p,t) end
-    if q.step=="duplicate" or q.step=="materialize" or q.step=="apply" or q.step=="bypass" or q.step=="confirmImport" then
+    if q.sound then sound(p,t) end
+    if q.step=="mix" or q.step=="duplicate" or q.step=="materialize" or q.step=="apply" or q.step=="bypass" or q.step=="confirmImport" then
         check(pm:SaveProject(),"save")
-    elseif q.filename and (q.step=="before" or q.step=="after" or q.step=="restored") then
+    elseif q.filename and (q.step=="before" or q.step=="after" or q.step=="mixed" or q.step=="restored") then
         render(p,t)
     elseif q.step=="backup" or q.step=="checkpoint" then
         if not q.reuse then
