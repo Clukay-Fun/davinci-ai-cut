@@ -2,30 +2,41 @@
 
 以用户文案为准的口播粗剪命令行工具，面向 DaVinci Resolve 免费版（仅通过 FCPXML、SRT 等文件导入对接，不依赖外部脚本接口和 Studio 功能）。
 
-## 当前进度
+## 模块状态
 
-**模块 1–3 已完成并冻结。模块 4–8 已实现，待集中审查。** 模块 4、5、8 合并前须通过人工验收。
+**8 个模块均已合入 `main`，默认冻结维护。** [PR #6](https://github.com/Clukay-Fun/davinci-ai-cut/pull/6) 合入了模块 4–8，合并提交为 [`01b1e19`](https://github.com/Clukay-Fun/davinci-ai-cut/commit/01b1e19da227e1d3c255b2d42c4d332243dbc78f)。
 
-1. `video_probe`：**已完成并冻结**（CLI 子命令 `probe`）
-2. `video_transcribe`：**已完成并冻结（PR #3 已合入，后续升级素材身份契约 `schema_version = "1.1"`）**（CLI 子命令 `transcribe`；使用单一引擎 SenseVoice INT8 + Python `sherpa-onnx==2.0.1` CPU 本地离线推理；输出版本化 `transcript.json`，含素材文件 SHA-256 与字节大小指纹、原生 token 时间点、声学语音区域、覆盖审计与音频 PTS 时间映射审计）
-3. `silence_report`：**已完成并冻结（PR #4 已合入）**（CLI 子命令 `silence-report`；基于 16kHz 声学分析与 `schema 1.1` 转录结果检测停顿及疑似换气，输出 `silence_report` `schema_version = "1.0"` JSON，仅产出裁切时间区间）
-4. `fcpxml_builder` 生成原片粗剪时间线与双向时间映射（`fcpxml-builder`）
-5. `subtitle_align` 根据文案、转录与实际时间映射生成字幕及差异报告（`subtitle-align`）
-6. `cover_extract` 抽取清晰稳定的 PNG 候选（`cover-extract`）
-7. `reference_analyze` 分析镜头节奏、响度及可用的字幕位置（`reference-analyze`）
-8. `video_review` 定位成片画面、字幕和遮挡问题（`video-review`）
+| 序号 | 模块 | CLI 子命令 | 主要输出 |
+| --- | --- | --- | --- |
+| 1 | `video_probe` | `probe` | 媒体信息、主音视频流和可变帧率（VFR）探测结果 |
+| 2 | `video_transcribe` | `transcribe` | 本地 SenseVoice INT8 转录、SRT 和含素材指纹、覆盖与时间映射审计的 `transcript.json`（1.1） |
+| 3 | `silence_report` | `silence-report` | 停顿、疑似换气和建议裁切区间的 JSON 报告（1.0） |
+| 4 | `fcpxml_builder` | `fcpxml-builder` | 引用原片的 FCPXML、双向时间映射和可选的重映射字幕 |
+| 5 | `subtitle_align` | `subtitle-align` | 按文案和剪后时间线生成的 SRT、差异报告 |
+| 6 | `cover_extract` | `cover-extract` | 去重后的 PNG 封面候选和筛选报告 |
+| 7 | `reference_analyze` | `reference-analyze` | 视觉变化、疑似换镜、音量包络及可用的字幕位置 |
+| 8 | `video_review` | `video-review` | 字幕、挡脸、黑边、重复帧和疑似冻结等复核线索及检查覆盖率 |
 
-迁移约定：每次迁移算法时同步迁移对应测试用例；不迁移网页工作台和渲染管线。
+### 已知限制与验收记录
+
+- **自动粗剪**要求素材身份、转录覆盖和时间映射通过检查。导入 Resolve 后，按 `first_cue_frame` 核对首条字幕的落点。分行宽度是估算值，实际效果受字体、字号和描边影响。
+- **封面候选**去重后可能少于请求数，表情自然度需人工判断。
+- **参考分析**区分局部叠加变化与疑似换镜，换镜仍需回看确认。音量包络采用 RMS dBFS，未做 LUFS 加权，听感需另行核对。
+- **成片检查**依赖配套 SRT 和本机 Swift、Vision 来抽查字幕和挡脸风险。超出安全区的文字仍可能完整可见。重复帧、疑似冻结和三帧混合分别报告，一般重影仍无法可靠排除。
+
+**20261216 样本**已在 Resolve 免费版复验时间线导入、媒体关联、播放、末帧、字幕同步和竖屏排版。音频人工听审尚无通过记录。独立拍摄原文尚未提供，暂未验证该原文的对齐效果。
+
+同日既有导出成片的字幕定位、人脸定位、安全区和同帧遮挡各覆盖 20/20 条，截断检查覆盖 19/20 条。第 13 条（19.600–22.200 秒）因 OCR 证据不足保留为 `inconclusive`。这些数字只表示该样本的抽查覆盖率。
 
 ## 开发流程（Workflow V2.0）
 
-本项目采用三阶段协作流程：
+PR #6 的临时 Goal 模式已结束。后续工作恢复三阶段流程。
 
-- **阶段 A（需求与技术方案）**：确定模块目标、接口契约、技术方案与验收标准。
-- **阶段 B（开发与本地验收）**：一次性完成实现、测试、真实素材验证、文档更新并创建 PR。
-- **阶段 C（最终审查与合并）**：完成 PR 审查、必要人工验收后授权合并并清理分支。
+- **阶段 A（需求与技术方案）** 由 Tu 和用户确定范围、接口、方案与验收标准。
+- **阶段 B（开发与本地验收）** 用户批准方案后，由 Gemini 主导实现、测试、真实素材验证、文档更新及 PR 交付。
+- **阶段 C（最终审查与合并）** 由 Tu 主导审查，核对必要的人工验收并授权合并。
 
-角色分工：Gemini 主导开发，Tu 负责方案决策、最终审查与合并授权，Astra 按需参与复杂问题独立审查。模块 4（`fcpxml_builder`）、模块 5（`subtitle_align`）、模块 8（`video_review`）在合并前须通过人工验收。详细开发规范、冻结策略及缺陷分级标准以 [AGENTS.md](AGENTS.md) 为准。
+Astra 按需参与独立审查。模块 4、5、8 的相关变更仍须在合并前通过对应人工验收。迁移算法时同步迁移测试用例，不迁移网页工作台和渲染管线。详细规范见 [AGENTS.md](AGENTS.md)。
 
 ## 环境要求
 
@@ -137,7 +148,7 @@ uv run python -m davinci_ai_cut.video_transcribe /path/to/video.mp4 \
 
 - 第一版**仅支持含视频流的媒体文件**（纯音频返回错误，不伪造视频时间坐标）；直接调用 `probe_video` 实时探测，不提供 `--probe-json`。
 - **退出码语义**（已重写 `argparse.error` 消除冲突）：
-  - `0`：正常完成且时间映射与 ASR 时间戳均可安全用于自动剪辑（不代表已通过阶段 2D 人工验收）。
+  - `0`：正常完成且时间映射与 ASR 时间戳均可安全用于自动剪辑（人工验收需另行确认）。
   - `1`：参数解析、输入、模型、外部工具、推理或输出路径冲突错误。
   - `2`：转录已完成并输出诊断 JSON，但时间映射不可靠、存在严重 ASR 时间戳异常、无可用语音区域或非零音频覆盖/ownership 审计未通过，禁止直接用于自动剪辑。
 - **数据契约**（`schema_version = "1.1"`，序列化强制 `allow_nan=False`）：
@@ -267,10 +278,12 @@ uv run davinci-ai-cut reference-analyze workspace/exported.mp4 \
   --review-report workspace/video_review.json --output workspace/reference_report.json
 ```
 
-**封面**按显示帧 PTS 在 `[--start, --end)` 内抽样，默认至片尾。首选达到清晰度门槛、附近两帧动作量小的画面。后续在质量达到剩余最佳分数 90% 的候选中，优先选择与已选画面差异大的帧。算法不判断表情，最终自然度由人工确认。
+**封面**按显示帧 PTS 在 `[--start, --end)` 内抽样，默认至片尾。首选达到清晰度门槛、附近两帧动作量小的画面。算法不判断表情，最终自然度由人工确认。
 
-- `--min-gap` 控制时间间隔，`--duplicate-threshold` 控制平均灰度差。另用分块均值比较亮度补偿后的结构差异，`--similarity-threshold` 默认 0.97，达到该值即去重。相似度越接近 1，画面越相似。
-- `cover_report.json` 记录清晰度、动作量、质量、候选间比较和选取原因。`selection.discarded` 列出淘汰依据。候选不足时少出图并提示原因，全部缺乏细节时仅保留一张标记样本。每次最多 1000 个采样窗口、32 张原显示尺寸 PNG。旧目录多余的 PNG 不会自动清理，以本次候选清单为准。
+- 后续候选逐一与**全部已选封面**比较。与任意一张的时间间隔小于 `--min-gap`、平均灰度差不大于 `--duplicate-threshold`，或亮度补偿后的分块结构相似度达到 `--similarity-threshold`（默认 0.97），即淘汰。
+- 在通过筛选且质量达到当轮最高分 90% 的候选中，优先选择与已选集合的最大相似度最低的帧。`cover_report.json` 中的 `max_similarity_to_previous` 记录该最大值，首张为 `null`。
+- 报告保留清晰度、动作量、质量和选取原因。`selection.discarded[].conflicts` 列出与最终集合冲突的封面名次、帧号、时间和指标。`discarded_counts` 每帧只统计一次首要原因。
+- 候选不足时少出图并提示原因，全部缺乏细节时仅保留一张标记样本。每次最多 1000 个采样窗口、32 张原显示尺寸 PNG。旧目录多余的 PNG 不会自动清理，以本次候选清单为准。
 
 **成片检查**按显示方向逐帧解码。`issues` 提供时间、级别、依据及局限。结合 `checks` 查看已实际执行的检查。
 
