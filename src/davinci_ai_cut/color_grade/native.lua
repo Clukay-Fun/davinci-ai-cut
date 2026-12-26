@@ -1,5 +1,6 @@
 -- Only the fresh, neutral first Color node in each approved clip may be claimed.
 local function colors(t)
+    local apply=q.step=="apply" or q.step=="materialize"
     local clips=t:GetItemListInTrack("video",1)
     local function triple(a)
         return string.format("%.6f %.6f %.6f",a[1],a[2],a[3])
@@ -12,14 +13,14 @@ local function colors(t)
     end
     local function read(item)
         local g=check(item:GetNodeGraph(),"color_graph")
-        check(g:GetNumNodes()==1 and item:GetFusionCompCount()==0,"foreign_graph")
+        check(g:GetNumNodes()==1 and (q.captions or item:GetFusionCompCount()==0),"foreign_graph")
         local actual=check(item:GetCDL(1),"no_cdl")
         return g,g:GetNodeLabel(1) or "",g:GetNodeEnabled(1),actual
     end
     for _,decision in ipairs(q.colors) do
         local g,label,enabled,actual=read(clips[decision.index])
         local neutral=same(actual.Saturation,1) and table.concat({actual.Slope,actual.Offset,actual.Power},"|")==q.balance
-        if q.step=="apply" then
+        if apply then
             check(enabled and ((label=="" and neutral) or (label==decision.label and (neutral or equal(actual,cdl(decision))))),"occupied_color")
         else
             check(label==decision.label and equal(actual,cdl(decision)),"color_modified")
@@ -31,7 +32,7 @@ local function colors(t)
         local item=clips[decision.index]
         local g,label,enabled,actual=read(item)
         local goal=cdl(decision)
-        if q.step=="apply" then
+        if apply then
             if label=="" then
                 check(g:SetNodeLabel(1,decision.label),"name_grade")
                 out.partial="named"
@@ -40,7 +41,7 @@ local function colors(t)
                 check(item:SetCDL(goal),"write_grade")
                 out.partial="cdl"
             end
-        elseif q.step=="bypass" and enabled then
+        elseif q.step=="bypass" and not q.enabled and enabled then
             check(g:SetNodeEnabled(1,false),"disable_grade")
         end
         g,label,enabled,actual=read(item)

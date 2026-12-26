@@ -1,0 +1,14 @@
+{
+  "type": "array", "maxItems": 48,
+  "items": {
+    "type":"object", "additionalProperties":false,
+    "required":["first","last","effect","mix","reason"],
+    "properties":{
+      "first":{"type":"integer","minimum":1,"maximum":9999},
+      "last":{"type":"integer","minimum":1,"maximum":9999},
+      "effect":{"type":"string","pattern":"light|tone|soften"},
+      "mix":{"type":"number","minimum":0.05,"maximum":0.55},
+      "reason":{"type":"string","pattern":"[^\\r\\n]{1,350}"}
+    }
+  }
+}
