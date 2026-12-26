@@ -1,6 +1,7 @@
 """镜头、音频包络与字幕框证据。"""
 
 import json
+import math
 import subprocess
 from fractions import Fraction as F
 from pathlib import Path
@@ -14,9 +15,9 @@ from davinci_ai_cut.reference_analyze.report import _caption_positions, _rhythm
 
 
 def _movie(path: Path, *, audio: bool, cut: bool) -> None:
-    color = "color=black:s=96x64:r=30000/1001:d=1"
+    color = "color=0x303030:s=96x64:r=30000/1001:d=1"
     if cut:
-        color += ",drawbox=color=white:t=fill:enable='gte(n,10)'"
+        color += ",drawbox=color=0xdddddd:t=fill:enable='gte(n,10)'"
     args = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", color]
     if audio:
         sound = "aevalsrc=exprs='if(lt(t,0.5),0,0.5*sin(2*PI*200*t))':s=48000:d=0.955"
@@ -36,6 +37,9 @@ def test_actual_cfr_cut_uses_pts_not_milliseconds_and_no_audio(tmp_path: Path):
     cuts = data["scene_detection"]["cuts"]
     assert len(cuts) == 1 and cuts[0]["score"] > 0.3
     assert F(cuts[0]["time"]) == F(10 * 1001, 30000)
+    assert cuts[0]["classification"] == "suspected_shot_change"
+    assert cuts[0]["shot_change_status"] == "suspected"
+    assert data["rhythm"]["suspected_shot_changes_per_minute"] > 0
     assert data["rhythm"]["shot_count"] == 2
     assert data["rhythm"]["median_duration"] == "1001/2000"
     assert data["loudness_envelope"]["status"] == "unavailable"
@@ -133,7 +137,7 @@ def test_verified_caption_samples_only(tmp_path: Path):
 
 def test_short_flash_and_audio_origin(tmp_path: Path):
     video = tmp_path / "flash.mov"
-    flash = "color=black:s=64x64:r=60:d=0.5,drawbox=color=gray:t=fill:enable='between(n,10,11)'"
+    flash = "color=0x303030:s=64x64:r=60:d=0.5,drawbox=color=gray:t=fill:enable='between(n,10,11)'"
     subprocess.run(
         [
             "ffmpeg",
@@ -159,6 +163,101 @@ def test_short_flash_and_audio_origin(tmp_path: Path):
     )
     separate = analyze_reference(video, ReferenceConfig(min_cut_gap_ms=0))
     assert [c["time"] for c in separate["scene_detection"]["cuts"]] == ["1/6", "1/5"]
-    assert analyze_reference(video)["rhythm"]["cut_count"] == 1
+    assert separate["rhythm"]["visual_change_count"] == 2
+    assert separate["rhythm"]["suspected_shot_change_count"] == 0
+    filtered = analyze_reference(video)
+    assert filtered["rhythm"]["visual_change_count"] == 1
+    assert filtered["rhythm"]["cut_count"] == 0
     first = separate["loudness_envelope"]["windows"][0]
     assert first["audio_start"] == "0/1" and first["video_start"] == "1/8"
+
+
+def test_overlay_disappearance_scattered_change_and_dark_end_card(tmp_path: Path):
+    movie = tmp_path / "transition.mov"
+    pattern = (
+        "color=0x303030:s=96x96:r=20:d=2,"
+        "drawbox=x=12:y=36:w=72:h=48:color=white:t=fill:enable='lt(n,7)',"
+        "drawbox=y=0:h=24:color=white:t=fill:enable='gte(n,15)',"
+        "drawbox=y=72:h=24:color=white:t=fill:enable='gte(n,15)',"
+        "drawbox=color=black:t=fill:enable='gte(n,26)',"
+        "drawbox=x=36:y=36:w=24:h=24:color=white:t=fill:enable='gte(n,26)'"
+    )
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", pattern, "-c:v", "libx264", str(movie)],
+        check=True,
+    )
+    report = analyze_reference(movie)
+    events = report["scene_detection"]["cuts"]
+    assert [F(c["time"]) for c in events] == [F(7, 20), F(15, 20), F(26, 20)]
+    assert [c["classification"] for c in events] == [
+        "local_overlay_change",
+        "visual_change",
+        "global_visual_change",
+    ]
+    assert events[0]["evidence"]["active_box"] == [0.125, 0.375, 0.875, 0.875]
+    assert events[0]["evidence"]["outside_changed_ratio"] < 0.05
+    assert events[-1]["evidence"]["near_black_before_after"][1] > 0.9
+    assert all(c["shot_change_status"] == "unconfirmed" for c in events)
+    rhythm = report["rhythm"]
+    assert rhythm["visual_change_count"] == 3 and rhythm["visual_changes_per_minute"] == 90
+    assert rhythm["cut_count"] == rhythm["suspected_shot_change_count"] == 0
+    assert rhythm["cuts_per_minute"] == rhythm["suspected_shot_changes_per_minute"] == 0
+    assert rhythm["windows_10s"][0]["visual_change_count"] == 3
+    assert rhythm["windows_10s"][0]["cut_count"] == 0
+
+
+@pytest.mark.parametrize(("early", "late"), [(0, 0), (0.25, 0.25), (0.1, 0.4), (0.4, 0.1)])
+def test_controlled_rms_and_sample_coverage(tmp_path: Path, early: float, late: float):
+    movie = tmp_path / "amplitude.mov"
+    # 每 100ms 窗包含 20 个完整正弦周期，预期 RMS 为振幅除以根号二。
+    sound = f"aevalsrc=exprs='if(lt(t,0.4),{early},{late})*sin(2*PI*200*t)':s=48000:d=1"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=gray:s=64x64:r=20:d=1",
+            "-f",
+            "lavfi",
+            "-i",
+            sound,
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "pcm_s16le",
+            str(movie),
+        ],
+        check=True,
+    )
+    report = analyze_reference(movie)
+    assert report["rhythm"]["visual_change_count"] == 0
+    audio = report["loudness_envelope"]
+    coverage = audio["coverage"]
+    assert coverage["window_count"] == 10
+    assert coverage["decoded_samples_per_channel"] == 48000
+    assert coverage["decoded_duration"] == "1/1"
+    assert coverage["last_window_samples"] == 4800
+    assert coverage["pts_overlap_samples"] == coverage["pts_gap_samples"] == 0
+    levels = audio["level_summary"]
+    for i, w in enumerate(audio["windows"]):
+        assert w["decoded_start_sample"] == i * 4800
+        assert w["pts_delta_samples"] == 0
+        assert F(w["audio_start"]) == F(i, 10)
+        amp = early if i < 4 else late
+        if amp:
+            expected = 20 * math.log10(amp / math.sqrt(2))
+            assert w["rms_dbfs"] == pytest.approx(expected, abs=0.01)
+        else:
+            assert w["digital_silence"] and w["rms_dbfs"] is None
+    if early:
+        expected_change = abs(20 * math.log10(late / early))
+        assert levels["largest_adjacent_change_db"] == pytest.approx(expected_change, abs=0.01)
+        assert levels["range_db"] == pytest.approx(expected_change, abs=0.01)
+    else:
+        assert levels["digital_silence_windows"] == 10
+        assert levels["min_rms_dbfs"] is levels["max_rms_dbfs"] is None
+        assert levels["range_db"] is levels["largest_adjacent_change_db"] is None
+    json.dumps(report, allow_nan=False)

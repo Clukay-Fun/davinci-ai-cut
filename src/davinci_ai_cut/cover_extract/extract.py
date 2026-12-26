@@ -3,6 +3,7 @@
 import json
 import math
 import subprocess
+from collections import Counter
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -25,6 +26,7 @@ class CoverConfig:
     count: int = 5
     min_gap: Fraction = Fraction(1, 2)
     duplicate_threshold: float = 2.0
+    similarity_threshold: float = 0.97
 
     def bounds(self, duration: Fraction) -> tuple[Fraction, Fraction]:
         end = self.end if self.end is not None else duration
@@ -32,6 +34,8 @@ class CoverConfig:
             raise InputMediaError("要求 0 ≤ 起点 < 终点 ≤ 视频时长，采样间隔须为正数。")
         if self.min_gap < 0 or not 0 <= self.duplicate_threshold <= 255:
             raise InputMediaError("最小时间间距须非负，近似重复灰度阈值须在 0–255 之间。")
+        if not 0 < self.similarity_threshold <= 1:
+            raise InputMediaError("视觉相似度阈值须大于 0 且不超过 1。")
         if not 1 <= self.count <= 32:
             raise InputMediaError("PNG 候选数量应在 1–32 之间。")
         if math.ceil((end - self.start) / self.interval) > 1000:
@@ -152,13 +156,31 @@ def extract_covers(
         score(i, times[i], pixels[i], width, height, [pixels[j] for j in nearby[i]])
         for i in centers
     ]
-    selected, threshold = rank(candidates, config.count, config.min_gap, config.duplicate_threshold)
+    ranking = rank(
+        candidates,
+        config.count,
+        config.min_gap,
+        config.duplicate_threshold,
+        config.similarity_threshold,
+    )
+    selected = ranking.selected
+    threshold = ranking.threshold
     frames = _pngs(meta, sorted(c.frame for c in selected))
     files: dict[Path, bytes | str] = {}
     entries = []
     for order, item in enumerate(selected, 1):
         path = output_dir / f"cover_{order:02d}.png"
         files[path] = frames[item.frame]
+        pairs = ranking.comparisons[item.frame]
+        low_detail = item.sharpness == 0 or item.sharpness < threshold
+        reason = "在质量相近的候选中，与已选画面的最高相似度最低。"
+        if order == 1:
+            if low_detail:
+                reason = "所有采样帧都缺乏细节，仅供参考。"
+            elif item.motion is None:
+                reason = "唯一可用的画面，未评估动作量。"
+            else:
+                reason = "达到清晰度门槛且动作量最小。"
         entries.append(
             {
                 "rank": order,
@@ -168,12 +190,28 @@ def extract_covers(
                 "sharpness": item.sharpness,
                 "motion": item.motion,
                 "neighbor_frames": nearby[item.frame],
-                "low_detail": item.sharpness == 0 or item.sharpness < threshold,
+                "low_detail": low_detail,
+                "quality_score": ranking.quality[item.frame] if item.motion is not None else None,
+                "selection_reason": reason,
+                "max_similarity_to_previous": max((p["similarity"] for p in pairs), default=None),
+                "comparisons": pairs,
             }
         )
     warnings = []
+    reasons = {
+        "low_detail": "画面细节不足",
+        "time_gap": "与已选帧时间过近",
+        "gray_duplicate": "平均灰度差过小",
+        "visual_duplicate": "网格结构近似",
+        "count_limit": "已达到请求数量",
+    }
+    counts = Counter(c["reason"] for c in ranking.discarded)
     if len(entries) < config.count:
-        warnings.append("采样范围或近似重复筛选导致候选数量少于指定数量。")
+        details = "，".join(f"{reasons[key]} {n} 帧" for key, n in counts.items())
+        warnings.append(
+            f"请求 {config.count} 张，实际采样 {len(candidates)} 帧，"
+            f"{details + '，' if details else ''}最终输出 {len(entries)} 张。"
+        )
     if not nearby[centers[0]]:
         warnings.append("视频仅一帧，无法测量相邻帧动作量。")
     report = {
@@ -195,11 +233,20 @@ def extract_covers(
             "requested_count": config.count,
             "min_gap": format_fraction(config.min_gap),
             "duplicate_threshold": config.duplicate_threshold,
+            "similarity_threshold": config.similarity_threshold,
             "gray_width": width,
             "gray_height": height,
             "low_detail_threshold": threshold,
         },
         "candidates": entries,
+        "selection": {
+            "metric": "1 减灰度网格的归一化均方根差，补偿最多 12 级亮度偏移。越近 1 越相似。",
+            "policy": "首选清晰稳定帧。后续在最佳剩余质量的 90% 以上优先选差异大的帧。未判断表情。",
+            "quality": "清晰度相对中位数的比例（上限 1）除以（1 + 动作量）。",
+            "reason_labels": reasons,
+            "discarded_counts": dict(counts),
+            "discarded": ranking.discarded,
+        },
         "warnings": warnings,
     }
     files[output_dir / "cover_report.json"] = json_text(report)

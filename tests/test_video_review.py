@@ -135,8 +135,8 @@ def test_title_excluded_and_later_two_line_caption_preferred(monkeypatch):
     }
 
     def observe(meta, indices):
-        assert indices == [5, 9, 15, 19]
-        return samples
+        assert indices == [3, 5, 6, 7, 8, 9, 13, 15, 16, 17, 18, 19]
+        return {i: samples.get(i, {"lines": [], "faces": []}) for i in indices}
 
     monkeypatch.setattr(captions, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(captions.shutil, "which", lambda _: "/usr/bin/swift")
@@ -149,10 +149,12 @@ def test_title_excluded_and_later_two_line_caption_preferred(monkeypatch):
     assert checks["subtitle_safe_area"]["status"] == "sampled"
     assert [item["time"] for item in evidence] == ["9/10", "3/2"]
     assert evidence[0]["caption"]["text"] == "新年有\n新气象"
+    assert evidence[0]["display_state"] == "progressive_reveal"
+    assert evidence[1]["display_state"] == "inconclusive"
+    assert checks["subtitle_truncation"]["unverified_count"] == 1
     assert [(r["kind"], r["start"]) for r in rows] == [
         ("subtitle_outside_safe_area", "9/10"),
         ("face_overlap", "9/10"),
-        ("subtitle_truncation_candidate", "3/2"),
     ]
 
     def unavailable(meta, indices):

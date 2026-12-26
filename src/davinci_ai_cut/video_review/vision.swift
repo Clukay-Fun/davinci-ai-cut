@@ -12,14 +12,26 @@ for path in CommandLine.arguments.dropFirst() {
         text.recognitionLanguages = ["zh-Hans", "en-US"]
         text.usesLanguageCorrection = false
         let face = VNDetectFaceRectanglesRequest()
-        try handler.perform([text, face])
-        let lines: [[String: Any]] = (text.results ?? []).compactMap { observation in
-            guard let candidate = observation.topCandidates(1).first else { return nil }
-            return ["text": candidate.string, "confidence": candidate.confidence,
-                    "box": box(observation.boundingBox)]
+        // 分别执行，使任一请求失败时仍可审计另一项的位置与覆盖率。
+        var row: [String: Any] = [:]
+        do {
+            try handler.perform([text])
+            let lines: [[String: Any]] = (text.results ?? []).compactMap { observation in
+                guard let candidate = observation.topCandidates(1).first else { return nil }
+                return ["text": candidate.string, "confidence": candidate.confidence,
+                        "box": box(observation.boundingBox)]
+            }
+            row["lines"] = lines
+        } catch {
+            row["text_error"] = error.localizedDescription
         }
-        let faces = (face.results ?? []).map { box($0.boundingBox) }
-        let data = try JSONSerialization.data(withJSONObject: ["lines": lines, "faces": faces])
+        do {
+            try handler.perform([face])
+            row["faces"] = (face.results ?? []).map { box($0.boundingBox) }
+        } catch {
+            row["face_error"] = error.localizedDescription
+        }
+        let data = try JSONSerialization.data(withJSONObject: row)
         print(String(decoding: data, as: UTF8.self))
     }
 }

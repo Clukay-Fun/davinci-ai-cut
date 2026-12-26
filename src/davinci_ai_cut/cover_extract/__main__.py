@@ -32,6 +32,12 @@ def configure_parser(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--duplicate-threshold", type=float, default=2.0, help="近似重复的平均灰度差上限，默认 2"
     )
+    parser.add_argument(
+        "--similarity-threshold",
+        type=float,
+        default=0.97,
+        help="网格相似度达到该值时判为近似重复，默认 0.97",
+    )
     parser.add_argument("--overwrite", action="store_true", help="允许覆盖已有输出")
 
 
@@ -43,6 +49,7 @@ def run_command(args: argparse.Namespace) -> int:
         args.count,
         args.min_gap,
         args.duplicate_threshold,
+        args.similarity_threshold,
     )
     report = extract_covers(args.video, args.output_dir, config, overwrite=args.overwrite)
     path = args.output_dir.expanduser() / "cover_report.json"

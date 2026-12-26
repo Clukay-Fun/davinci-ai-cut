@@ -62,7 +62,7 @@ def _metadata(video: str, stream: int, flag: str, filters: str) -> Iterator[tupl
 
 def detect_cuts(
     meta: VideoMetadata, threshold: float, min_gap: Fraction
-) -> tuple[int, list[tuple[Fraction, float]]]:
+) -> tuple[int, list[tuple[Fraction, float, int]]]:
     """按原始显示顺序扫描，在相距不足 min_gap 的切点中保留分数更高者。"""
     stats = meta.pts_interval_stats
     if not stats or not stats.time_base:
@@ -72,7 +72,7 @@ def detect_cuts(
         f"setpts=PTS-STARTPTS,settb=expr={format_fraction(tick)},"
         "select='gte(scene,0)',metadata=print:key=lavfi.scene_score:file=-"
     )
-    cuts: list[tuple[Fraction, float]] = []
+    cuts: list[tuple[Fraction, float, int]] = []
     previous = -1
     count = 0
     for pts, fields in _metadata(meta.path, meta.video_stream_index, "-vf", filters):
@@ -91,9 +91,9 @@ def detect_cuts(
             raise InputMediaError("场景切点超过探测到的视频时长。")
         if cuts and time - cuts[-1][0] < min_gap:
             if score > cuts[-1][1]:
-                cuts[-1] = (time, score)
+                cuts[-1] = (time, score, count - 1)
         else:
-            cuts.append((time, score))
+            cuts.append((time, score, count - 1))
     return count, cuts
 
 
@@ -116,6 +116,9 @@ def audio_envelope(meta: VideoMetadata, window_ms: int) -> dict:
     windows = []
     previous_end = 0
     discontinuities = 0
+    decoded = gaps = overlaps = max_offset = 0
+    levels = []
+    steps = []
     for pts, fields in _metadata(meta.path, meta.audio_stream_index, "-af", filters):
         try:
             level = float(fields["lavfi.astats.Overall.RMS_level"])
@@ -128,8 +131,16 @@ def audio_envelope(meta: VideoMetadata, window_ms: int) -> dict:
             or (not math.isfinite(level) and level != -math.inf)
         ):
             raise ExternalToolError("FFmpeg 的音频窗口大小或 RMS 无效。")
-        if pts != previous_end:
+        delta = pts - previous_end
+        if delta:
             discontinuities += 1
+            gaps += max(delta, 0)
+            overlaps += max(-delta, 0)
+        max_offset = max(max_offset, abs(pts - decoded))
+        if math.isfinite(level):
+            levels.append(level)
+            if windows and windows[-1]["rms_dbfs"] is not None:
+                steps.append(level - windows[-1]["rms_dbfs"])
         previous_end = pts + int(samples)
         start = Fraction(pts, rate)
         windows.append(
@@ -137,10 +148,13 @@ def audio_envelope(meta: VideoMetadata, window_ms: int) -> dict:
                 "audio_start": format_fraction(start),
                 "video_start": format_fraction(start + offset) if offset is not None else None,
                 "sample_count": int(samples),
+                "decoded_start_sample": decoded,
+                "pts_delta_samples": delta,
                 "rms_dbfs": None if level == -math.inf else level,
                 "digital_silence": level == -math.inf,
             }
         )
+        decoded += int(samples)
     return {
         "status": "measured",
         "method": "FFmpeg astats 全声道 RMS dBFS，数字静音以 null 表示。未作 LUFS 加权。",
@@ -149,6 +163,26 @@ def audio_envelope(meta: VideoMetadata, window_ms: int) -> dict:
         "requested_window_ms": window_ms,
         "video_offset": format_fraction(offset) if offset is not None else None,
         "window_pts_discontinuities": discontinuities,
-        "timing_note": "按解码窗口 PTS 和流起点换算，起点未知时视频坐标留空。仅供参考。",
+        "coverage": {
+            "window_count": len(windows),
+            "decoded_samples_per_channel": decoded,
+            "decoded_duration": format_fraction(Fraction(decoded, rate)),
+            "last_window_samples": windows[-1]["sample_count"],
+            "pts_gap_samples": gaps,
+            "pts_overlap_samples": overlaps,
+            "max_abs_pts_offset_samples": max_offset,
+        },
+        "level_summary": {
+            "digital_silence_windows": len(windows) - len(levels),
+            "min_rms_dbfs": min(levels, default=None),
+            "max_rms_dbfs": max(levels, default=None),
+            "range_db": round(max(levels) - min(levels), 6) if levels else None,
+            "largest_adjacent_change_db": round(max(map(abs, steps)), 6) if steps else None,
+            "basis": "仅统计非数字静音窗，变化量只比较直接相邻的两个有限读数。",
+        },
+        "timing_note": (
+            "audio_start 与 video_start 依据窗口 PTS 和流起点，起点未知时视频坐标留空。"
+            "decoded_start_sample 是逐窗累加的解码样本坐标。PTS 间隙或重叠不等于样本遗漏或重复。"
+        ),
         "windows": windows,
     }

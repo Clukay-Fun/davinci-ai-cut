@@ -13,7 +13,7 @@ from davinci_ai_cut.common.frame_selection import frame_selector
 from davinci_ai_cut.cover_extract import CoverConfig
 from davinci_ai_cut.cover_extract.__main__ import main
 from davinci_ai_cut.cover_extract.extract import _sample
-from davinci_ai_cut.cover_extract.ranking import rank, score
+from davinci_ai_cut.cover_extract.ranking import difference, rank, score, visual_similarity
 
 
 def test_clear_still_first_and_remove_neighbors_and_duplicates():
@@ -25,9 +25,15 @@ def test_clear_still_first_and_remove_neighbors_and_duplicates():
     duplicate = score(2, F(1), dot, 5, 5, [negative])
     moving = score(3, F(2), negative, 5, 5, [flat, dot])
     soft = score(4, F(3), flat, 5, 5, [flat])
-    results, threshold = rank([soft, moving, duplicate, near, still], 3, F(1, 2), 2)
-    assert results == [still, moving, soft]
-    assert soft.sharpness < threshold < still.sharpness
+    ranking = rank([soft, moving, duplicate, near, still], 3, F(1, 2), 2)
+    # 有清晰帧时，不再像旧排名一样用纯色候选补满数量。
+    assert ranking.selected == [still, moving]
+    assert {d["frame_index"]: d["reason"] for d in ranking.discarded} == {
+        1: "time_gap",
+        2: "gray_duplicate",
+        4: "low_detail",
+    }
+    assert soft.sharpness < ranking.threshold < still.sharpness
     assert still.motion == 0 < moving.motion
     with pytest.raises(InputMediaError):
         score(0, F(0), flat, 5, 5, [b""])
@@ -47,6 +53,9 @@ def test_nonuniform_pts_and_sparse_half_open_range():
         CoverConfig(interval=F(0)),
         CoverConfig(count=0),
         CoverConfig(duplicate_threshold=float("nan")),
+        CoverConfig(similarity_threshold=float("nan")),
+        CoverConfig(similarity_threshold=0),
+        CoverConfig(similarity_threshold=1.1),
         CoverConfig(start=F(2)),
         CoverConfig(end=F(3)),
         CoverConfig(min_gap=F(-1)),
@@ -143,6 +152,12 @@ def test_cli_keeps_display_size_and_only_writes_selected_frames(tmp_path: Path):
     assert len(report["candidates"]) == 3
     for rank_index, item in enumerate(report["candidates"], 1):
         assert item["rank"] == rank_index
+        assert item["selection_reason"]
+        assert item["quality_score"] > 0
+        assert len(item["comparisons"]) == rank_index - 1
+        assert item["max_similarity_to_previous"] == max(
+            (pair["similarity"] for pair in item["comparisons"]), default=None
+        )
         assert item["frame_index"] in (2, 4, 6, 8)
         assert F(item["time"]) == F(item["frame_index"], 10)
         png = Path(item["path"]).read_bytes()
@@ -202,3 +217,45 @@ def test_static_short_clip_reports_only_unique_frame(tmp_path: Path):
     assert len(report["candidates"]) == 1
     assert report["candidates"][0]["low_detail"]
     assert report["warnings"]
+    assert "请求 5 张" in report["warnings"][0]
+    assert "输出 1 张" in report["warnings"][0]
+    assert sum(report["selection"]["discarded_counts"].values()) == 2
+
+
+def test_grid_rejects_near_duplicate_with_light_and_texture_change_far_apart():
+    original = bytes(44 if (i // 64 // 8 + i % 64 // 8) % 2 else 176 for i in range(64 * 64))
+    # 整体亮度、像素噪声和小块细节均不同。单看平均灰度差或时间间距会重复选中。
+    changed = bytes(
+        x + (20 if i < 128 else 0) + (2 if i % 2 else 10) for i, x in enumerate(original)
+    )
+    first = score(0, F(0), original, 64, 64, [original])
+    second = score(300, F(10), changed, 64, 64, [original])
+    assert difference(original, changed) > 2
+    sim = visual_similarity(first, second)
+    assert 0.97 < sim < 1
+    result = rank([first, second], 5, F(2), 2)
+    assert result.selected == [first]
+    assert result.discarded[0]["reason"] == "visual_duplicate"
+    assert result.discarded[0]["similarity"] == sim
+    assert result.discarded[0]["against_rank"] == 1
+    assert len(rank([first, second], 5, F(2), 2, similarity_threshold=1).selected) == 2
+
+
+def test_diversity_only_breaks_ties_between_similarly_good_frames():
+    first_pixels = bytes(50 if i % 2 else 200 for i in range(100))
+
+    def variant(i, changed, motion):
+        pixels = bytes(250 - v if j < changed else v for j, v in enumerate(first_pixels))
+        other = bytes(v + motion for v in pixels)
+        return score(i, F(i), pixels, 10, 10, [other])
+
+    first = variant(0, 0, 0)
+    similar = variant(1, 10, 1)
+    diverse = variant(2, 60, 1)
+    extreme_motion = variant(3, 100, 40)
+    assert visual_similarity(first, diverse) < visual_similarity(first, similar)
+    assert visual_similarity(first, extreme_motion) < visual_similarity(first, diverse)
+    result = rank([similar, first, extreme_motion, diverse], 2, F(0), 2)
+    assert result.selected == [first, diverse]
+    assert len(result.discarded) == 2
+    assert result.quality[extreme_motion.frame] < result.quality[diverse.frame] * 0.9

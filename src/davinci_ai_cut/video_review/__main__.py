@@ -35,6 +35,15 @@ def run_command(args: argparse.Namespace) -> int:
     result = review_video(args.video, srt=args.srt, config=config)
     write_outputs({args.output: json_text(result)}, inputs=inputs, overwrite=args.overwrite)
     print(f"已写入 {args.output}，发现 {len(result['issues'])} 项线索。请核对检查范围。")
+    if args.srt:
+        checks = result["checks"]
+        total = checks["subtitle_detection"]["total_cues"]
+        print(
+            f"字幕安全区 {checks['subtitle_safe_area']['checked_cues']}/{total}，"
+            f"截断证据 {checks['subtitle_truncation']['checked_cues']}/{total}，"
+            f"同帧人脸遮挡 {checks['face_overlap']['checked_cues']}/{total}。"
+            "未验证的条目及原因见各项 unverified_cues。"
+        )
     return 0
 
 

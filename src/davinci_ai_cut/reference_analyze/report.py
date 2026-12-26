@@ -1,6 +1,7 @@
 """把镜头边界、音量与可验证的字幕位置证据分别汇总。"""
 
 from bisect import bisect_left
+from collections import Counter
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -10,6 +11,13 @@ from davinci_ai_cut.common.errors import InputMediaError
 from davinci_ai_cut.common.outputs import read_json
 from davinci_ai_cut.common.time_math import format_fraction, parse_rational
 from davinci_ai_cut.reference_analyze.signals import audio_envelope, detect_cuts
+from davinci_ai_cut.reference_analyze.spatial import (
+    GRID,
+    LOOKAHEAD,
+    PIXEL_DELTA,
+    SIDE,
+    classify_changes,
+)
 from davinci_ai_cut.video_probe import probe_video
 from davinci_ai_cut.video_transcribe import snapshot_source_file, verify_source_snapshot_unchanged
 
@@ -171,20 +179,59 @@ def analyze_reference(
     frame_count, cuts = detect_cuts(
         meta, config.scene_threshold, Fraction(config.min_cut_gap_ms, 1000)
     )
+    evidence = classify_changes(meta, [i for _, _, i in cuts], frame_count)
+    events = []
+    suspected = []
+    for (time, score, i), detail in zip(cuts, evidence, strict=True):
+        events.append({"time": format_fraction(time), "score": score, "frame_index": i, **detail})
+        if detail["shot_change_status"] == "suspected":
+            suspected.append(time)
+
+    duration = Fraction(meta.duration)
+    rhythm = _rhythm(duration, suspected)
+    rhythm.update(
+        {
+            "basis": "cut_count、镜头时长和分窗 cut_count 只使用疑似换镜，无人工确认。",
+            "visual_change_count": len(events),
+            "visual_changes_per_minute": round(60 * len(events) / float(duration), 4),
+            "suspected_shot_change_count": len(suspected),
+            "suspected_shot_changes_per_minute": rhythm["cuts_per_minute"],
+            "classification_counts": dict(Counter(e["classification"] for e in events)),
+        }
+    )
+    visual_times = [t for t, _, _ in cuts]
+    for w in rhythm["windows_10s"]:
+        w["visual_change_count"] = bisect_left(visual_times, Fraction(w["end"])) - bisect_left(
+            visual_times, Fraction(w["start"])
+        )
     sound = audio_envelope(meta, config.window_ms)
     verify_source_snapshot_unchanged(snapshot, video)
     return {
         "schema_version": "1.0",
         "source": source,
         "scene_detection": {
-            "method": "FFmpeg scene_score",
+            "method": "FFmpeg scene_score 筛选突变，按邻帧空间分布与持续性分类。",
+            "spatial_method": {
+                "gray_side": SIDE,
+                "tiles_per_side": GRID,
+                "pixel_delta": PIXEL_DELTA,
+                "lookahead_frames": LOOKAHEAD,
+                "basis": (
+                    "灰度差达到 pixel_delta 视为变化。格内变化至少 40% 时计入 active_tiles，"
+                    "active_box 为这些格的归一化外框 [左,上,右,下]。"
+                    "局部密集且框外稳定提示叠加变化。全域持续变化排除近黑或近白主导后才提示疑似换镜。"
+                ),
+            },
             "threshold": config.scene_threshold,
             "min_cut_gap_ms": config.min_cut_gap_ms,
             "frame_count": frame_count,
-            "cuts": [{"time": format_fraction(time), "score": score} for time, score in cuts],
-            "limitations": "切点是画面突变候选，闪光或叠图可能误报，相似画面的跳剪和渐变可能漏检。",
+            "cuts": events,
+            "limitations": (
+                "cuts 保留所有视觉变化候选。空间分布不能确认镜头切换或图层语义。"
+                "运动、闪光和图卡可能误报，相似画面的跳剪和渐变可能漏检。"
+            ),
         },
-        "rhythm": _rhythm(Fraction(meta.duration), [time for time, _ in cuts]),
+        "rhythm": rhythm,
         "loudness_envelope": sound,
         "subtitle_positions": positions,
     }

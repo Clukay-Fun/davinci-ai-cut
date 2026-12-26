@@ -267,10 +267,22 @@ uv run davinci-ai-cut reference-analyze workspace/exported.mp4 \
   --review-report workspace/video_review.json --output workspace/reference_report.json
 ```
 
-- **封面**按显示帧 PTS 在 `[--start, --end)` 内抽帧，默认至片尾。对缩略图计算拉普拉斯方差、前后两帧附近的灰度差。优先选取清晰、动作小的帧，并根据时间间距和 `--duplicate-threshold` 去重。每次最多 1000 个采样窗口、32 张原显示尺寸 PNG。实际数量可能更少。以本次 `cover_report.json` 的候选路径、时间和评分为准，旧目录中多余的 PNG 不会自动清理。算法不判断表情。
-- **成片检查**在显示方向下缩小并逐帧分析黑边、黑帧、纯色和疑似静止。可调整 `--border-ratio`、`--min-border-ms`、`--still-difference`、`--min-still-ms`。静止候选需人工判断是否卡帧，重影标为未验证。每条 `issues` 含时间、级别、依据和局限。
-- 配套成片 SRT、macOS 本地 Swift 工具链及 Vision 可用时，抽查最多 `--max-vision-samples` 条（默认 120）。每条在 50% 和 90% 处选正文匹配较好的一帧，检查中下部一至两行字幕的参考安全区、疑似首尾缺字及对同帧人脸框的遮挡（超过 25% 提示）。图卡、逐字出现、复杂背景和 OCR 漏字可能误报或漏报。查看 `checks` 中 `sampled`、`partial`、`unverified` 和实际覆盖数量。检查不改变成片。
-- **参考分析**用 FFmpeg 的画面变化分数和实际显示 PTS 估算镜头切点，默认 `--scene-threshold 0.3 --min-cut-gap-ms 40`。输出镜头时长、每分钟切点及 10 秒分窗统计。全声道 RMS dBFS 按 `--window-ms 100` 独立统计，未做 LUFS 加权，也不据此判断切点。可省略 `--review-report` 单独运行。只有同素材且有可靠 OCR 证据时才统计抽样字幕位置，其他情况说明不可用原因。
+**封面**按显示帧 PTS 在 `[--start, --end)` 内抽样，默认至片尾。首选达到清晰度门槛、附近两帧动作量小的画面。后续在质量达到剩余最佳分数 90% 的候选中，优先选择与已选画面差异大的帧。算法不判断表情，最终自然度由人工确认。
+
+- `--min-gap` 控制时间间隔，`--duplicate-threshold` 控制平均灰度差。另用分块均值比较亮度补偿后的结构差异，`--similarity-threshold` 默认 0.97，达到该值即去重。相似度越接近 1，画面越相似。
+- `cover_report.json` 记录清晰度、动作量、质量、候选间比较和选取原因。`selection.discarded` 列出淘汰依据。候选不足时少出图并提示原因，全部缺乏细节时仅保留一张标记样本。每次最多 1000 个采样窗口、32 张原显示尺寸 PNG。旧目录多余的 PNG 不会自动清理，以本次候选清单为准。
+
+**成片检查**按显示方向逐帧解码。`issues` 提供时间、级别、依据及局限。结合 `checks` 查看已实际执行的检查。
+
+- 按 `--border-ratio`、`--min-border-ms` 检查持续黑边。全黑帧、暗底前景单列。末尾突然切入的持续暗底，若有被黑色环绕且变化的前景，可提示 `end_card_candidate`。图卡意图须人工核对。
+- 缩略图相邻帧完全相同和仅相似分别计数。相似度由 `--still-difference` 控制，达到 `--min-still-ms` 后结合前后运动区分静态场景、疑似冻结与不确定的定格。`temporal_blend` 另查三帧中移动区域接近前后帧等权混合的线索。缩放、运动模糊和转场仍会干扰，`ghosting` 保持未验证，不能据此排除其他重影。
+- 提供配套 SRT 且 macOS Swift、Vision 可用时，均匀抽查最多 `--max-vision-samples` 条（默认 120）。每条按 30%、50%、65%、75%、85%、90% 取不同采样帧。缺少完整匹配时，可按邻近稳定字幕位置局部补查，须至少两帧完整匹配。识别框还原至显示画面，人脸取自同一时刻的全帧。
+- 逐字补齐、持续缺少同一端文字、超出参考安全区和无法定位分别记录。仅在显示后段仍有多帧持续缺字证据时提示疑似截断。字幕框覆盖人脸框超过 25% 时提示复核。字幕定位、人脸定位、安全区、截断和同帧遮挡各自提供 `checked_cues`、`total_cues`、`coverage_ratio` 和 `unverified_cues`。抽样覆盖率不代表逐帧通过。
+
+**参考分析**用 FFmpeg 的场景分数和实际显示 PTS 筛选视觉变化，默认 `--scene-threshold 0.3 --min-cut-gap-ms 40`。可省略 `--review-report`，只有同素材且有可靠 OCR 证据时才统计抽样字幕位置。
+
+- `scene_detection.cuts` 保留全部变化候选。根据邻帧的变化范围、空间分布和持续性区分中性变化、局部叠加、全局变化及疑似换镜。`rhythm.visual_changes_per_minute` 统计全部变化。`cuts_per_minute`、`cut_count`、片段时长及 10 秒分窗中的换镜数仅按疑似换镜计算，不代表人工确认。
+- `loudness_envelope` 按 `--window-ms`（默认 100）统计全声道 RMS dBFS。静音读数用 `null`，保留尾部短窗。`coverage` 给出每声道解码样本数、时长及窗口 PTS 间距偏差，`level_summary` 记录峰谷和相邻有限读数最大变化。未做 LUFS 加权，音量不参与换镜判断。
 
 模块 4–8 的 JSON 均使用各自的 `schema_version = "1.0"`。五个命令默认拒绝覆盖输出，`--overwrite` 仍会保护输入及其别名。每个文件单独原子发布，多文件发布遇到普通写入异常会尝试回滚。参数、身份不符或 I/O 错误返回 1。粗剪安全准入拒绝时返回 2，不生成新时间线。检查程序返回 0 仅表示执行成功，人工验收仍需使用实际文件。
 

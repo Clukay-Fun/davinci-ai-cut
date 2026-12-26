@@ -30,7 +30,11 @@ def run_command(args: argparse.Namespace) -> int:
     config = ReferenceConfig(args.scene_threshold, args.min_cut_gap_ms, args.window_ms)
     report = analyze_reference(video, config, review_report=review)
     write_outputs({output: json_text(report)}, inputs=inputs, overwrite=args.overwrite)
-    print(f"检测到 {report['rhythm']['cut_count']} 个候选切点，报告见 {output}")
+    rhythm = report["rhythm"]
+    print(
+        f"检测到 {rhythm['visual_change_count']} 个视觉变化候选，"
+        f"其中疑似换镜 {rhythm['suspected_shot_change_count']} 处，报告见 {output}"
+    )
     return 0
 
 
