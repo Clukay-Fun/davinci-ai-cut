@@ -77,7 +77,19 @@ func target() -> AXUIElement {
   return main
 }
 func newProject() {
-  let manager = unique(windows(), "not in project manager")
+  let manager = unique(value(ax, "AXWindows") as? [AXUIElement] ?? [], "not in project manager")
+  // After File > Close Project Qt can retain an invisible blank editor as AXMainWindow.
+  if let cached = value(ax, "AXMainWindow"), !CFEqual(cached, manager) {
+    let items = children(cached as! AXUIElement)
+    let visible =
+      CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]]
+    guard items.contains(where: { value($0, "AXDescription") as? String == "项目：新建项目" }),
+      !items.contains(where: { ["经过编辑", "Edited"].contains(content($0)) }),
+      visible?.filter({ $0["kCGWindowOwnerPID"] as? Int32 == app.processIdentifier }).map({
+        $0["kCGWindowName"] as? String ?? ""
+      }) == ["项目管理器"]
+    else { stop("editor state uncertain") }
+  }
   guard title(manager) == "项目管理器",
     children(manager).contains(where: { title($0) == "本地" && value($0, "AXValue") as? Int == 1 })
   else { stop("local manager required") }
@@ -205,7 +217,7 @@ if args[1] == "call" {
     request.range(of: "^[a-f0-9]{32}$", options: .regularExpression) != nil,
     q["project"] as? String == project
   else { stop("invalid request") }
-  let bootstrap = q["step"] as? String == "bind" || q["step"] as? String == "prepare"
+  let bootstrap = ["bind", "prepare", "confirmImport"].contains(q["step"] as? String ?? "")
   guard bootstrap || !children(main).contains(where: { ["经过编辑", "Edited"].contains(content($0)) })
   else {
     stop("unsaved changes in task project")
@@ -219,7 +231,14 @@ if args[1] == "call" {
   _ = send(challenge, "DAC" + nonce)
   let src = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent(
     "control.lua")
-  let body = try String(contentsOf: src, encoding: .utf8).split(separator: "\n").filter {
+  var program = try String(contentsOf: src, encoding: .utf8)
+  if q["captions"] != nil {
+    let file = src.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(
+      "subtitle_style/captions.lua")
+    program = program.replacingOccurrences(
+      of: "--@captions", with: try String(contentsOf: file, encoding: .utf8))
+  }
+  let body = program.split(separator: "\n").filter {
     !$0.hasPrefix("--")
   }.joined(separator: " ")
   let line = "do local q=" + literal(q) + " " + body + " end"

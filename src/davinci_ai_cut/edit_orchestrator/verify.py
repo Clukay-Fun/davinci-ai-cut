@@ -28,6 +28,8 @@ def decoded_audio(path, tm, frames):
     )["streams"]
     (video,) = [s for s in streams if s["codec_type"] == "video"]
     (audio,) = [s for s in streams if s["codec_type"] == "audio"]
+    if "nb_frames" in video:
+        require(int(video["nb_frames"]) == frames, "渲染帧数异常")
     require(
         (video["width"], video["height"], Fraction(video["avg_frame_rate"]))
         == (tm.source["display_width"], tm.source["display_height"], tm.fps),
