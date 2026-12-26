@@ -34,6 +34,8 @@ def test_copy_gains_require_bound_receipts(tmp_path, monkeypatch, helper):
                 plan="plan",
                 step="rebind",
                 old="source",
+                restore="DAC_run_restore",
+                project="DAC_run_restore",
                 folder="folder",
                 library="lib",
                 spans=[(0, 20)],
@@ -109,7 +111,7 @@ def test_minus_six_control_rejects_original_mix_and_a3_change(tmp_path, monkeypa
     monkeypatch.setattr(check, "decoded_audio", lambda *a: {})
     monkeypatch.setattr(check, "pcm", lambda p: array("h", sounds[p.name]))
     monkeypatch.setattr(check, "_diff", lambda *a: nullcontext(BytesIO()))
-    monkeypatch.setattr(check, "_read", lambda p: b"\\x00")
+    monkeypatch.setattr(check, "_read", lambda p: bytes(1))
     tm = SimpleNamespace(fps=check.RATE // 2)
     plan = dict(sound=dict(mode="calibration"))
 

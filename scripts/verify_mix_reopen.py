@@ -40,11 +40,20 @@ def checked(q):
     return r
 
 
-def import_copy(host, source, dest):
+def import_copy(host, source, dest, *, visual=False):
     # The host project is only an access point to the same local project library.
     _, _, q = completed(host)
     s, _, origin = completed(source)
-    require(origin.get("sound"), "仅验证有实际分轨的混音工程")
+    if visual:
+        require(
+            host == source
+            and origin.get("cards")
+            and origin.get("moves")
+            and not any(key in origin for key in ("sound", "images", "portraits", "motion")),
+            "仅支持当前已完成的纯口播图卡与推近工程",
+        )
+    else:
+        require(origin.get("sound"), "仅验证有实际分轨的混音工程")
     require(
         (q["library"], q["folder"]) == (origin["library"], origin["folder"]), "工程库位置不一致"
     )
@@ -63,6 +72,7 @@ def import_copy(host, source, dest):
     )
     binding = dict(
         source=str(source),
+        mode="visual" if visual else "audio",
         plan=s["plan"],
         old=origin["uid"],
         copy=q["restore"],
@@ -95,8 +105,12 @@ def recovered(source, dest):
         "备份、导入记录或项目库发生变化",
     )
     q = driver.request_for(source, s | dict(phase="rebind"), *ctx)
-    stage.attach(q, source, s, ctx[1], ctx[2])
-    q.pop("audioIdentity")
+    if ctx[2].get("sound"):
+        require(record.get("mode", "audio") == "audio", "非混音副本")
+        stage.attach(q, source, s, ctx[1], ctx[2])
+        q.pop("audioIdentity")
+    else:
+        require(record.get("mode") == "visual" and record["host"] == s["project"], "非画面副本")
     return s, ctx, q
 
 
@@ -119,11 +133,13 @@ def bound(source, dest, *, quieter=False):
         timeline=copy["timeline"],
         objects=copy["objects"],
         origin=int(copy["origin"]),
-        audioIdentity=copy["audio"],
     )
+    if "sound" in q:
+        q["audioIdentity"] = copy["audio"]
     if "images" in q:
         q["imageIdentity"] = copy["pictures"]
     if quieter:
+        require(q.get("sound"), "本任务无分轨")
         changed = load(dest / "attenuated.json")
         intent = load(dest / "gain-intent.json")
         require(intent["project"] == q["uid"] and intent["delta"] == -6, "调节意图与副本不符")
@@ -140,6 +156,7 @@ def bound(source, dest, *, quieter=False):
 def attenuate(source, dest):
     require(not (dest / "gain-intent.json").exists(), "已发起调音，禁止重复执行")
     _, _, q = bound(source, dest)
+    require(q.get("sound"), "本任务无分轨")
     require(bridge.invoke("assess", q["project"]) == "target", "非目标副本")
     checked(q)
     _, _, q = bound(source, dest)
@@ -155,13 +172,17 @@ def attenuate(source, dest):
     print("保存后回读 A2", receipt["attenuated"], flush=True)
 
 
-def render(source, dest):
-    s, ctx, q = bound(source, dest, quieter=True)
+def render_copy(q, dest, name):
+    require(
+        q["uid"] != q["original"]
+        and q["project"] == q["restore"] == "DAC_" + q["run"] + "_restore"
+        and name in ("a2-minus-six", "layout-check"),
+        "只能渲染恢复副本",
+    )
     saved = load(dest / "after-save.json")
     driver.check_receipt(q | dict(request=saved["request"]), saved)
     require(bridge.invoke("assess", q["project"]) == "target", "非目标副本")
     checked(q)
-    name = "a2-minus-six"
     path = dest / (name + ".mp4")
     require(not path.exists() and not path.is_symlink(), "输出已存在")
     publish(dest / "render-intent.json", dict(project=q["uid"], name=name, plan=q["plan"]))
@@ -187,7 +208,12 @@ def render(source, dest):
         time.sleep(5)
     else:
         raise ValueError("渲染等待超限，保留现场")
-    rendered = fingerprint(path)
+    return path, fingerprint(path)
+
+
+def render(source, dest):
+    s, ctx, q = bound(source, dest, quieter=True)
+    path, rendered = render_copy(q, dest, "a2-minus-six")
     result = compare(source, ctx[1], ctx[2], s["proof"]["frames"], restored=path)
     require(fingerprint(path) == rendered, "验证期间预览改变")
     bound(source, dest, quieter=True)
@@ -211,6 +237,18 @@ def open_manager(q, target):
     match = dict(project=q["project"], request=q["request"])
     require(bridge.invoke("manager", target, match) == "manager", "项目管理器未确认")
     print("请分步打开", target, flush=True)
+
+
+def confirm_return(q, dest):
+    require(bridge.invoke("assess", q["project"]) == "target", "请打开起点工程")
+    receipt = checked(q)
+    publish(dest / "original-return.json", receipt)
+    match = dict(project=q["project"], request=q["request"])
+    require(
+        bridge.invoke("dismiss", q["project"], match) == "dismissed",
+        "控制台状态未知",
+    )
+    print("起点已核验", receipt["project"], flush=True)
 
 
 def main():
@@ -237,15 +275,7 @@ def main():
                 if args.step == "manager":
                     open_manager(q, copy["project"])
                 elif args.step == "confirm":
-                    require(bridge.invoke("assess", q["project"]) == "target", "请打开起点工程")
-                    receipt = checked(q)
-                    publish(dest / "original-return.json", receipt)
-                    match = dict(project=q["project"], request=q["request"])
-                    require(
-                        bridge.invoke("dismiss", q["project"], match) == "dismissed",
-                        "控制台状态未知",
-                    )
-                    print("起点已核验", receipt["project"], flush=True)
+                    confirm_return(q, dest)
                 else:
                     _, _, copy = bound(source, dest, quieter=True)
                     require(load(dest / "verified.json")["project"] == copy["uid"], "未完成确认")

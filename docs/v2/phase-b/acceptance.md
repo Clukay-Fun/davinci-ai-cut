@@ -58,6 +58,29 @@ PR #8 已合并。实施规则与计划从 9c364cb 起草。[16-A 安全闭环](
 
 原片和 auto03 纯口播版按各自主音轨重新解码，双声道 48 kHz PCM 分别与 listening-01 两份 WAV 逐字节相同。分段首尾各取至多 100 ms，扣除原片 321 样本起点偏移，末段拆出不足整帧的 1200 样本单列。该段声道均值的 RMS 分别为 −78.54 和 −93.14 dBFS，低电平下无法可靠判断尾音或删失。不要凭片段时长、AAC 填充或低电平认定同步通过。原声和字幕复听仍待验。
 
+## 图卡文字与构图的副本复验
+
+[复验入口](../../../scripts/verify_visual_reopen.py)与[内部 Lua](../../../src/davinci_ai_cut/edit_orchestrator/layout_trial.lua)只用于开发验收。适用范围为已验证、包含文字图卡和推近、没有分轨混音、插图、人像或其他动效的任务。使用项目的同一写锁。导演及审片协议不能调用该动作。SOURCE 为已打开的原任务目录，DEST 为未使用的私有目录。以下参数是 auto03 验收选择，均从 1 起计数。
+
+```bash
+uv run python scripts/verify_visual_reopen.py preflight "$SOURCE" "$DEST" --card 1 --line 2 --move 1 --extend 2 --scale 1.105
+uv run python scripts/verify_visual_reopen.py import "$SOURCE" "$DEST"
+uv run python scripts/verify_visual_reopen.py manager "$SOURCE" "$DEST"
+# 在本地项目管理器选择唯一匹配的另名副本
+uv run python scripts/verify_visual_reopen.py bind "$SOURCE" "$DEST"
+uv run python scripts/verify_visual_reopen.py edit "$SOURCE" "$DEST" --card 1 --line 2 --move 1 --extend 2 --scale 1.105
+uv run python scripts/verify_visual_reopen.py render "$SOURCE" "$DEST"
+uv run python scripts/verify_visual_reopen.py return "$SOURCE" "$DEST"
+# 在本地项目管理器选择原任务工程
+uv run python scripts/verify_visual_reopen.py confirm "$SOURCE" "$DEST"
+```
+
+仅允许把原图卡的一行从同句向前多取若干字，重新检查数字、否定、可读时长和布局。推近峰值经原轨迹重新编译，不能改变关键帧时间。图卡和推近必须在同一段内，时间互不重叠。预期只更新恢复副本的 Text+ 正文及一条缩放曲线。保存后再次回读，渲染目标为独立 layout-check.mp4，核对解码音轨、两处目标、相邻和未改帧、复位与人脸位置。遇冲突或中断保留现场，禁止盲重放。操作员切换工程不计入无人值守验证。
+
+**当前进度。** 本机 delivery-audit-02 中保存导入前 Fusion 文件的核对记录。auto03 的 37 个字幕 Text+ 节点和 3 个图卡 Text+ 节点的字体、字重及正文与原计划相符。两个 Transform 共 20 个缩放关键帧，按片段起始帧换算后时间和值相符。离线重编第 1 张图卡第 2 行，引用向前扩 2 字，第一处推近从 1.045 变为 1.105。20 句字幕和其他对象未改。锁屏时导入命令在创建副本前停止，未改原工程。实际重开、修改及重渲染待验，不能用导入前文件证明恢复成功。
+
+定向回归 79 passed，全量 pytest 376 passed, 1 skipped（默认关闭的真实 ASR 集成）。Ruff、格式、Swift 类型和格式、Git 差异检查通过。
+
 ## 采证与集中复核
 
 每里程碑在隔离目录运行针对性测试及真实样例，再跑 uv run pytest、uv run ruff check、uv run ruff format --check、git diff --check 和暂存差异，核对基线范围及本目录上级的 SHA 清单。脱敏记录关键输出，原片、DRP、模型调用细节及预览只留本机。工程恢复先另名导入，核对媒体、节点与剪口，不能凭文件存在通过。
