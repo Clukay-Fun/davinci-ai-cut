@@ -9,9 +9,10 @@ from pathlib import Path
 import pytest
 
 from davinci_ai_cut.common.errors import InputMediaError
+from davinci_ai_cut.common.frame_selection import frame_selector
 from davinci_ai_cut.cover_extract import CoverConfig
 from davinci_ai_cut.cover_extract.__main__ import main
-from davinci_ai_cut.cover_extract.extract import _sample, _selector
+from davinci_ai_cut.cover_extract.extract import _sample
 from davinci_ai_cut.cover_extract.ranking import rank, score
 
 
@@ -70,7 +71,7 @@ def test_long_frame_selection_is_accepted_by_ffmpeg():
             "-i",
             "color=black:s=8x8:r=120:d=10",
             "-vf",
-            f"select='{_selector(indices)}',format=gray",
+            f"select='{frame_selector(indices)}',format=gray",
             "-fps_mode",
             "passthrough",
             "-f",

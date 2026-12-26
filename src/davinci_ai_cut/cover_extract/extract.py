@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from davinci_ai_cut.common.errors import ExternalToolError, InputMediaError
+from davinci_ai_cut.common.frame_selection import frame_selector
 from davinci_ai_cut.common.outputs import check_paths, json_text, write_outputs
 from davinci_ai_cut.common.time_math import format_fraction
 from davinci_ai_cut.cover_extract.ranking import rank, score
@@ -92,17 +93,9 @@ def _sample(times: list[Fraction], start: Fraction, end: Fraction, interval: Fra
     return selected
 
 
-def _selector(indices: list[int]) -> str:
-    """用平衡分支限制 FFmpeg 表达式深度，避免长片逐项相加触及解析限制。"""
-    if len(indices) <= 8:
-        return "+".join(f"eq(n,{i})" for i in indices)
-    mid = len(indices) // 2
-    return f"if(lt(n,{indices[mid]}),{_selector(indices[:mid])},{_selector(indices[mid:])})"
-
-
 def _decode(meta: VideoMetadata, indices: list[int], filters: str, *output: str) -> bytes:
     # 去掉没有命中采样点的帧之后才缩放。passthrough 禁止合成或删除帧。
-    select = _selector(indices)
+    select = frame_selector(indices)
     return _run(
         "ffmpeg",
         "-nostdin",

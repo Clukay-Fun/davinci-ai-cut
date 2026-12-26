@@ -12,6 +12,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from davinci_ai_cut.common import format_fraction
+from davinci_ai_cut.common.frame_selection import frame_selector
 from davinci_ai_cut.common.srt import Cue
 from davinci_ai_cut.video_probe import VideoMetadata
 
@@ -94,17 +95,9 @@ def match_caption(text: str, lines: list[dict]) -> dict | None:
     return best
 
 
-def _selector(indices: list[int]) -> str:
-    """用平衡分支限制 FFmpeg 表达式深度，避免长片逐项相加触及解析限制。"""
-    if len(indices) <= 8:
-        return "+".join(f"eq(n,{i})" for i in indices)
-    mid = len(indices) // 2
-    return f"if(lt(n,{indices[mid]}),{_selector(indices[:mid])},{_selector(indices[mid:])})"
-
-
 def _observations(meta: VideoMetadata, indices: list[int]) -> dict[int, dict]:
     # 第二次按同一视频流解码，用显示帧序号选中上一遍已定位的 PTS，避免逐条 seek 偏差。
-    expr = _selector(indices)
+    expr = frame_selector(indices)
     scale = min(1, 1280 / max(meta.display_width, meta.display_height))
     w, h = (max(2, round(scale * x / 2) * 2) for x in (meta.display_width, meta.display_height))
     with TemporaryDirectory(prefix="davinci-review-") as directory:

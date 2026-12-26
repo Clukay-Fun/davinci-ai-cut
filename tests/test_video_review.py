@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from davinci_ai_cut.common import InputMediaError
+from davinci_ai_cut.common.frame_selection import frame_selector
 from davinci_ai_cut.common.srt import Cue
 from davinci_ai_cut.video_review import ReviewConfig, captions
 from davinci_ai_cut.video_review.__main__ import main
@@ -179,7 +180,7 @@ def test_invalid_threshold(kwargs):
 
 
 def test_ffmpeg_long_selection():
-    expr = captions._selector(list(range(0, 1000, 2)))
+    expr = frame_selector(list(range(0, 1000, 2)))
     selected = subprocess.run(
         [
             "ffmpeg",
