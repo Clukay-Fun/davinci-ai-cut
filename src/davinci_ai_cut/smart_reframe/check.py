@@ -39,18 +39,19 @@ def edges(image, width):
     return image[:width], image[-width:], image[::width], image[width - 1 :: width]
 
 
-def check_frame(a, b, width, f, reset):
+def check_frame(a, b, width, f, reset, card=False):
     for old, new in zip(edges(a, width), edges(b, width), strict=True):
         require(not (sum(new) < len(new) * 9 and sum(old) > len(old) * 28), f"构图出现新暗边 {f}")
     if reset:
         # Compare the upper half above the caption band at both neutral endpoints.
         n = len(a) // 2
-        diff = sum(abs(x - y) for x, y in zip(a[:n], b[:n], strict=True)) / n
+        start = len(a) // 4 if card else 0
+        diff = sum(abs(x - y) for x, y in zip(a[start:n], b[start:n], strict=True)) / (n - start)
         require(diff < 3.0, f"构图复位偏差 {f}")
         return diff
 
 
-def edges_and_returns(a, b, frames, moves):
+def edges_and_returns(a, b, frames, moves, cards=()):
     endpoints = {frame for m in moves for frame in (m["start"], m["end"] - 1)}
     reset = {}
     width, height = 144, 256
@@ -86,7 +87,14 @@ def edges_and_returns(a, b, frames, moves):
             for f in range(frames):
                 old, new = proc.stdout.read(size), proc.stdout.read(size)
                 require(len(old) == len(new) == size, "边界检查缺帧")
-                error = check_frame(old, new, width, f, f in endpoints)
+                error = check_frame(
+                    old,
+                    new,
+                    width,
+                    f,
+                    f in endpoints,
+                    f in endpoints and any(c["start"] <= f < c["end"] for c in cards),
+                )
                 if error is not None:
                     reset[str(f)] = error
             require(not proc.stdout.read(1) and proc.wait() == 0, "边界帧数异常")

@@ -12,7 +12,16 @@ def compose(bundle, tm, run, baseline, intent, track=None):
         type(intent) is dict
         and {"style", "moves"}
         <= set(intent)
-        <= {"style", "moves", "portrait", "test_portrait", "grades"}
+        <= {
+            "style",
+            "moves",
+            "portrait",
+            "test_portrait",
+            "grades",
+            "cards",
+            "images",
+            "replace_image",
+        }
         and "revision" not in intent["style"],
         "不支持的联合计划",
     )
@@ -45,6 +54,13 @@ def compose(bundle, tm, run, baseline, intent, track=None):
             all(b <= x for (_, b), (x, _) in zip(ranges, ranges[1:], strict=False)),
             "单项对照必须分段",
         )
+    if {"cards", "images", "replace_image"} & set(intent):
+        from davinci_ai_cut.visual_insert.cards import cards
+
+        require("cards" in intent and "test_portrait" not in intent, "图卡复验不可混入人像复验")
+        items, omitted = cards(plan, tm)
+        plan.update(schema_version="2.5", cards=items)
+        skipped.extend(omitted)
     return plan
 
 
@@ -70,6 +86,14 @@ def enrich(q, plan):
 
 
 def readback(q, r):
+    if "cards" in q:
+        require(int(r["cards"]) == len(q["cards"]), "图卡回读缺失")
+    if "images" in q:
+        require(
+            len(r["pictures"].split(",")) == 2 * len(q["images"])
+            and r["pictures"] == q.get("imageIdentity", r["pictures"]),
+            "插图对象身份改变",
+        )
     if "portraits" in q:
         require(int(r["portraits"]) == len(q["portraits"]), "人像对象回读不完整")
     require(int(r["moves"]) == len(q["moves"]), "构图节点数量不符")
@@ -80,10 +104,20 @@ def preview(folder, tm, plan):
     from davinci_ai_cut.subtitle_style.evidence import preview as caption_preview
 
     proof = caption_preview(folder, tm, plan)
+    if plan.get("cards"):
+        from davinci_ai_cut.visual_insert.check import visible
+
+        proof["cards"] = visible(
+            folder / "before.mp4", folder / "after.mp4", proof["frames"], plan["cards"]
+        )
     return dict(
         **proof,
         **edges_and_returns(
-            folder / "before.mp4", folder / "after.mp4", proof["frames"], plan["moves"]
+            folder / "before.mp4",
+            folder / "after.mp4",
+            proof["frames"],
+            plan["moves"],
+            plan.get("cards", ()),
         ),
         framing=inspect(folder / "after.mp4", tm, plan),
     )

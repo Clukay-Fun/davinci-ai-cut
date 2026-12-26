@@ -322,6 +322,12 @@ if args[1] == "call" {
     program = program.replacingOccurrences(
       of: "--@portraits", with: try String(contentsOf: file, encoding: .utf8))
   }
+  if q["cards"] != nil {
+    let file = src.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(
+      "visual_insert/native.lua")
+    program = program.replacingOccurrences(
+      of: "--@cards", with: try String(contentsOf: file, encoding: .utf8))
+  }
   if q["colors"] != nil {
     let file = src.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(
       "color_grade/native.lua")

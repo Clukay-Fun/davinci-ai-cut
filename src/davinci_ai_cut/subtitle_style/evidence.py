@@ -114,7 +114,10 @@ def compare(a, b, plan, frames, *, revision=False):
                     halo = (max(0, x0 - 3), max(0, y0 - 3), min(W, x1 + 3), min(H, y1 + 3))
                     maximum = max(maximum, sum(frame.translate(ABOVE)) - _count(frame, halo))
             elif revision or not any(m["start"] < f < m["end"] - 1 for m in plan.get("moves", ())):
-                maximum = max(maximum, sum(frame.translate(ABOVE)))
+                changed = sum(frame.translate(ABOVE))
+                if not revision and any(c["start"] <= f < c["end"] for c in plan.get("cards", ())):
+                    changed -= _count(frame, (0, 0, W, H // 4))
+                maximum = max(maximum, changed)
                 control += 1
         require(not pipe.read(1), "额外渲染帧")
     absent = [k for k, d in proof.items() if not d["stable"]]

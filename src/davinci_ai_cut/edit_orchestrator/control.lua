@@ -26,7 +26,9 @@ local function snapshot(t)
     local objects = {}
     local target
     for _, kind in ipairs({"video","audio"}) do
-        check(t:GetTrackCount(kind)==1 and t:GetIsTrackEnabled(kind,1), "tracks")
+        local extra=kind=="video" and q.images and t:GetName()=="Preview"
+        local count=t:GetTrackCount(kind)
+        check((count==1 or (extra and count==2)) and t:GetIsTrackEnabled(kind,1), "tracks")
         local items = t:GetItemListInTrack(kind,1)
         check(#items==#q.spans, "clip_count")
         for i, item in ipairs(items) do
@@ -152,6 +154,7 @@ local function render(p,t)
 end
 --@moves
 --@portraits
+--@cards
 --@captions
 --@colors
 local function run()
@@ -231,6 +234,7 @@ local function run()
     if not q.colors then grade(item) end
     if q.captions then captions(t) end
     if q.colors then colors(t) end
+    if q.images then images(p,t) end
     if q.step=="duplicate" or q.step=="materialize" or q.step=="apply" or q.step=="bypass" or q.step=="confirmImport" then
         check(pm:SaveProject(),"save")
     elseif q.filename and (q.step=="before" or q.step=="after" or q.step=="restored") then
