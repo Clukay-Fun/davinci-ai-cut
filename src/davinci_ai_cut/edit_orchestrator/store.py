@@ -80,7 +80,7 @@ def current(folder):
     return state
 
 
-def submit(bundle, folder, limit=2, saturation=0.35, *, captions=None, grade=None):
+def submit(bundle, folder, limit=2, saturation=0.35, *, captions=None, grade=None, sequence=None):
     require(folder.absolute() == folder.resolve(), "任务路径不得包含链接")
     folder = folder.absolute()
     require(type(limit) is int and 0 <= limit <= 10, "重试上限须为 0–10")
@@ -88,6 +88,11 @@ def submit(bundle, folder, limit=2, saturation=0.35, *, captions=None, grade=Non
     baseline = digest([bundle, hashes])
 
     def make_plan(run):
+        if sequence is not None:
+            from .sequence import compose
+
+            require(grade is None and captions is None and saturation == 0.35, "联合计划冲突")
+            return compose(bundle, tm, run, baseline, sequence)
         if grade is not None:
             from davinci_ai_cut.color_grade import plan_grades
 

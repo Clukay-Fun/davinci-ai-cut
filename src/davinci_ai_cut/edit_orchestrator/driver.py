@@ -45,7 +45,11 @@ def context(folder, state):
     plan = load(folder / "edit-plan.json")
     require(digest(plan) == state["plan"], "计划被更改")
     tm = TimelineMap.from_dict(load(Path(bundle["timeline"])))
-    if plan.get("schema_version") == "2.2":
+    if plan.get("schema_version") == "2.3":
+        from .sequence import validate_sequence
+
+        action = validate_sequence(plan, bundle, tm, state["run"], state["baseline"])
+    elif plan.get("schema_version") == "2.2":
         from davinci_ai_cut.color_grade import validate_grades
 
         action = validate_grades(plan, tm, state["run"], state["baseline"])
@@ -98,14 +102,21 @@ def request_for(folder, state, bundle, tm, op):
     base = step in ("prepare", "before", "checkpoint")
     assigned = "rebind" if restored else "bind"
     project = restore if restored else state["project"]
-    captions = op.get("schema_version") == "2.1"
+    composite = op.get("schema_version") == "2.3"
+    captions = op.get("schema_version") == "2.1" or composite
     color = op.get("schema_version") == "2.2"
     control = op["operations"][0] if captions or color else op
     q = dict(
         run=state["run"],
         project=project,
         plan=state["plan"],
-        operation="caption-set" if captions else "color-set" if color else control["id"],
+        operation="sequence"
+        if composite
+        else "caption-set"
+        if captions
+        else "color-set"
+        if color
+        else control["id"],
         revision=1,
         request=secrets.token_hex(16),
         step=step,
@@ -155,6 +166,10 @@ def request_for(folder, state, bundle, tm, op):
                     layer | {"width": advance_width(layer["text"], layer["size"]) * layer["zoom"]}
                     for layer in row["layers"]
                 ]
+            if composite:
+                from .sequence import enrich
+
+                enrich(q, op)
             q["revised"] = step in ("bypass", "restored")
     if state["status"] == "inflight":
         q["reconcile"] = True
@@ -269,6 +284,10 @@ def check_receipt(q, r):
             ),
             "调色参数回读不符",
         )
+    if "moves" in q:
+        from .sequence import readback
+
+        readback(q, r)
     if "captions" in q:
         require(
             int(r["captions"]) == len(q["captions"])
@@ -332,10 +351,13 @@ def advance(folder, send=bridge.call):
                 return state
             if (
                 step == "backup"
-                and ctx[-1].get("schema_version") == "2.1"
+                and ctx[-1].get("schema_version") in ("2.1", "2.3")
                 and "preview" not in state
             ):
-                from davinci_ai_cut.subtitle_style.evidence import preview
+                if ctx[-1]["schema_version"] == "2.3":
+                    from .sequence import preview
+                else:
+                    from davinci_ai_cut.subtitle_style.evidence import preview
 
                 evidence = preview(folder, ctx[1], ctx[-1])
                 context(folder, state)
@@ -424,10 +446,22 @@ def advance(folder, send=bridge.call):
 
 
 def authorize_switch(folder, send=bridge.call):
-    """Under the writer lock recheck an idle, finished task before creating its successor."""
+    """Under the writer lock recheck an idle, terminal task before creating its successor."""
     old = current(folder)
+    # A failed decode after a complete render is also a safe terminal state
+    # for a new isolated attempt. Do not resume, mark as verified or reuse it.
+    rejected = (
+        old["phase"] == "backup"
+        and old["status"] == "stopped"
+        and old.get("error")
+        and "after" in old.get("artifacts", {})
+        and "checkpoint" in old["artifacts"]
+        and old.get("receipts", {}).get("after", {}).get("render") == "Complete"
+        and not old.get("partial")
+        and not old.get("job")
+    )
     require(
-        old["phase"] == "done" and old["status"] == "verified" and old.get("proof"),
+        rejected or (old["phase"] == "done" and old["status"] == "verified" and old.get("proof")),
         "前任务尚未完成",
     )
     last = "restored" if "restored" in old["receipts"] else "after"

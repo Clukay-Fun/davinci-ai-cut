@@ -267,6 +267,12 @@ if args[1] == "call" {
     program = program.replacingOccurrences(
       of: "--@captions", with: try String(contentsOf: file, encoding: .utf8))
   }
+  if q["moves"] != nil {
+    let file = src.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(
+      "smart_reframe/native.lua")
+    program = program.replacingOccurrences(
+      of: "--@moves", with: try String(contentsOf: file, encoding: .utf8))
+  }
   if q["colors"] != nil {
     let file = src.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(
       "color_grade/native.lua")
