@@ -154,7 +154,12 @@ def test_cli_keeps_display_size_and_only_writes_selected_frames(tmp_path: Path):
         assert item["rank"] == rank_index
         assert item["selection_reason"]
         assert item["quality_score"] > 0
-        assert len(item["comparisons"]) == rank_index - 1
+        previous = report["candidates"][: rank_index - 1]
+        assert [p["against_rank"] for p in item["comparisons"]] == list(range(1, rank_index))
+        for pair, other in zip(item["comparisons"], previous, strict=True):
+            assert pair["against_frame_index"] == other["frame_index"]
+            assert pair["against_time"] == other["time"]
+            assert F(pair["time_gap"]) == abs(F(item["time"]) - F(other["time"]))
         assert item["max_similarity_to_previous"] == max(
             (pair["similarity"] for pair in item["comparisons"]), default=None
         )
@@ -259,3 +264,63 @@ def test_diversity_only_breaks_ties_between_similarly_good_frames():
     assert result.selected == [first, diverse]
     assert len(result.discarded) == 2
     assert result.quality[extreme_motion.frame] < result.quality[diverse.frame] * 0.9
+
+
+def test_c_similar_to_a_but_not_b_is_rejected_against_the_set():
+    pixels = bytes(50 if i % 2 else 200 for i in range(100))
+    inverse = bytes(250 - v for v in pixels)
+    brighter = bytes(v + 7 + i % 3 for i, v in enumerate(pixels))
+    a = score(0, F(0), pixels, 10, 10, [pixels])
+    b = score(90, F(3), inverse, 10, 10, [inverse])
+    c = score(180, F(6), brighter, 10, 10, [pixels])
+    assert difference(a.pixels, c.pixels) > 2
+    assert visual_similarity(c, b) < 0.97 < visual_similarity(c, a)
+
+    result = rank([a, b, c], 3, F(2), 2)
+    assert result.selected == [a, b]
+    (rejected,) = result.discarded
+    assert rejected["frame_index"] == c.frame and rejected["compared_count"] == 2
+    assert [p["similarity"] for p in result.comparisons[c.frame]] == [
+        visual_similarity(c, a),
+        visual_similarity(c, b),
+    ]
+    (conflict,) = rejected["conflicts"]
+    assert conflict["reasons"] == ["visual_duplicate"]
+    assert conflict["against_rank"] == 1 and conflict["against_frame_index"] == a.frame
+    assert F(conflict["time_gap"]) == 6
+    assert conflict["gray_difference"] == difference(a.pixels, c.pixels)
+    assert conflict["similarity"] == visual_similarity(c, a)
+
+
+def test_discarded_frame_lists_every_conflicting_rank_and_metric():
+    pixels = bytes(50 if i % 2 else 200 for i in range(100))
+    inverse = bytes(250 - v for v in pixels)
+    a = score(0, F(0), pixels, 10, 10, [pixels])
+    b = score(60, F(2), inverse, 10, 10, [inverse])
+    c = score(30, F(1), pixels, 10, 10, [pixels])
+    result = rank([c, b, a], 3, F(2), 2)
+    assert result.selected == [a, b]
+    (rejected,) = result.discarded
+    assert rejected["reason"] == "time_gap"
+    assert [(p["against_rank"], p["reasons"]) for p in rejected["conflicts"]] == [
+        (1, ["time_gap", "gray_duplicate", "visual_duplicate"]),
+        (2, ["time_gap"]),
+    ]
+
+
+def test_diversity_uses_worst_similarity_even_when_latest_pick_is_different():
+    pixels = bytes(50 if i % 2 else 200 for i in range(100))
+
+    def variant(i, changed):
+        values = bytes(250 - v if j < changed else v for j, v in enumerate(pixels))
+        # 仅 A 完全静止，其余帧只有一个像素变化，保证仍在同一质量档内。
+        neighbor = values if i == 0 else bytes([values[0] + 1]) + values[1:]
+        return score(i, F(i), values, 10, 10, [neighbor])
+
+    a, b, c, d = (variant(i, n) for i, n in enumerate((0, 100, 10, 50)))
+    assert visual_similarity(c, b) < visual_similarity(d, b)
+    assert visual_similarity(c, a) > max(visual_similarity(d, x) for x in (a, b))
+    result = rank([a, b, c, d], 4, F(0), 2)
+    assert min(result.quality.values()) >= 0.9 * max(result.quality.values())
+    assert result.selected == [a, b, d, c]
+    assert max(p["similarity"] for p in result.comparisons[c.frame]) == visual_similarity(c, a)

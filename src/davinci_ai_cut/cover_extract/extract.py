@@ -241,7 +241,14 @@ def extract_covers(
         "candidates": entries,
         "selection": {
             "metric": "1 减灰度网格的归一化均方根差，补偿最多 12 级亮度偏移。越近 1 越相似。",
-            "policy": "首选清晰稳定帧。后续在最佳剩余质量的 90% 以上优先选差异大的帧。未判断表情。",
+            "policy": (
+                "首选清晰稳定帧。与任一已选帧冲突即淘汰。后续在最佳剩余质量的 90% 以上，"
+                "优先选择与全部已选帧的最大相似度最低者。未判断表情。"
+            ),
+            "discarded_basis": (
+                "conflicts 列出相对最终入选集合的全部冲突，时间和间隔以秒计。"
+                "discarded_counts 按每帧的首要原因统计一次。"
+            ),
             "quality": "清晰度相对中位数的比例（上限 1）除以（1 + 动作量）。",
             "reason_labels": reasons,
             "discarded_counts": dict(counts),

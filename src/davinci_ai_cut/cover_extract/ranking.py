@@ -111,32 +111,39 @@ def rank(
     }
     selected = [first]
     comparisons = {c.frame: [] for c in candidates}
-    discarded = []
-    remaining = [c for c in candidates if c is not first]
-    while remaining:
-        latest = selected[-1]
-        eligible = []
-        for c in remaining:
-            details = {"frame_index": c.frame, "time": format_fraction(c.time)}
-            if not c.sharpness or c.sharpness < threshold:
-                discarded.append({**details, "reason": "low_detail", "sharpness": c.sharpness})
-                continue
-            similarity = visual_similarity(c, latest)
-            mad = difference(c.pixels, latest.pixels)
-            pair = {"against_rank": len(selected), "similarity": similarity, "gray_difference": mad}
-            if abs(c.time - latest.time) < min_gap:
-                reason = "time_gap"
-            elif mad <= max_difference:
-                reason = "gray_duplicate"
-            elif similarity >= similarity_threshold:
-                reason = "visual_duplicate"
-            elif len(selected) == count:
-                reason = "count_limit"
-            else:
-                comparisons[c.frame].append(pair)
-                eligible.append(c)
-                continue
-            discarded.append({**details, "reason": reason, **pair})
+
+    def conflicts_for(candidate: Candidate) -> list[dict]:
+        pairs = comparisons[candidate.frame]
+        conflicts = []
+        for order, other in enumerate(selected, 1):
+            gap = abs(candidate.time - other.time)
+            # 已选集合只追加，不重排。按名次复用像素计算，每轮仍检查全部已选帧。
+            if order > len(pairs):
+                pairs.append(
+                    {
+                        "against_rank": order,
+                        "against_frame_index": other.frame,
+                        "against_time": format_fraction(other.time),
+                        "time_gap": format_fraction(gap),
+                        "gray_difference": difference(candidate.pixels, other.pixels),
+                        "similarity": visual_similarity(candidate, other),
+                    }
+                )
+            pair = pairs[order - 1]
+            reasons = []
+            if gap < min_gap:
+                reasons.append("time_gap")
+            if pair["gray_difference"] <= max_difference:
+                reasons.append("gray_duplicate")
+            if pair["similarity"] >= similarity_threshold:
+                reasons.append("visual_duplicate")
+            if reasons:
+                conflicts.append({**pair, "reasons": reasons})
+        return conflicts
+
+    remaining = [c for c in clear if c is not first]
+    while remaining and len(selected) < count:
+        eligible = [c for c in remaining if not conflicts_for(c)]
         if not eligible:
             break
         floor = 0.9 * max(quality[c.frame] for c in eligible)
@@ -150,4 +157,26 @@ def rank(
         )
         selected.append(chosen)
         remaining = [c for c in eligible if c is not chosen]
+
+    # 对早期淘汰的候选也补齐最终集合的冲突。保留旧版首个原因和指标，计数不重复。
+    chosen_frames = {c.frame for c in selected}
+    discarded = []
+    for c in candidates:
+        if c.frame in chosen_frames:
+            continue
+        conflicts = conflicts_for(c)
+        details = {
+            "frame_index": c.frame,
+            "time": format_fraction(c.time),
+            "compared_count": len(comparisons[c.frame]),
+            "conflicts": conflicts,
+        }
+        if not c.sharpness or c.sharpness < threshold:
+            details.update(reason="low_detail", sharpness=c.sharpness)
+        elif conflicts:
+            details.update(comparisons[c.frame][conflicts[0]["against_rank"] - 1])
+            details["reason"] = conflicts[0]["reasons"][0]
+        else:
+            details["reason"] = "count_limit"
+        discarded.append(details)
     return Ranking(selected, threshold, quality, comparisons, discarded)
