@@ -1,0 +1,56 @@
+{
+  "schema": "research-draft/0",
+  "status": "illustration_only",
+  "intent": "保留既有口播与剪口，改金额强调色、过冲幅度、第三段调色及试验增益",
+  "base": {
+    "id": "lab-A",
+    "project_sha256": "f9287e39e9a9486e2d4dc2dfeb460f87b5fe476cc5c2d6792b19d8355c43316e",
+    "original_fcpxml_sha256": "a5e5b0aae73b3b9779b4c3124c58760db587b39990a49319119a81884a9a2872",
+    "accepted_srt_sha256": "ab9ccc161d21ce2d3875e81e3a9f74460362f88da4372bdad606ebfd7cf94cd4",
+    "timeline_map_sha256": "4a96dc87cd06703938e2bc2a8b38f5865e4b5565a4f651779645e1bb2dfe467e"
+  },
+  "assets": [
+    {"id":"camera","role":"source_readonly","bytes":54679973,"sha256":"c3e1b27718e74019a556f29d7039b81111c25b88ea9b251af4874bedc4491237"},
+    {"id":"trial-tone","role":"calibration_only","sha256":"e71bef0b3204824585781538751dd5ec16f44ae25a2fb2e199bb1d6d66d93c9d"},
+    {"id":"card","role":"test_graphic","sha256":"739399ed698704e2c841bc8562f8610f281a30ca3a7651b1edf15ac35c17d4c7"}
+  ],
+  "timeline": {
+    "name":"V2_324", "fps":[30,1], "raster":[1080,1920], "sample_rate":48000,
+    "frames":[0,324], "interval":"half_open",
+    "segments":[
+      {"id":"s1","asset":"camera","src":[0,1],"dst":[0,1]},
+      {"id":"s2","asset":"camera","src":[88,100],"dst":[1,13]},
+      {"id":"s3","asset":"camera","src":[284,595],"dst":[13,324]}
+    ]
+  },
+  "operations":[
+    {
+      "id":"amount-accent","op":"fusion.patch","target":"s3","space":"comp_frame",
+      "expected":{"render_range_inclusive":[0,310],"timeline_origin":13,"cue":1,"cue_frames":[18,115],"text":"30万元","span_frames":[79,115]},
+      "nodes":[
+        {"id":"VCAmount","type":"TextPlus","set":{"Red1":0.16,"Green1":0.95,"Blue1":0.84},"size_curve":"pop"},
+        {"id":"VCAmountBase","type":"TextPlus","size_curve":"pop"},
+        {"id":"VCAmountMix","type":"Merge","preserve":["Blend"]},
+        {"id":"VCAmountBaseMix","type":"Merge","preserve":["Blend"]}
+      ],
+      "require_edges":[
+        ["VCAmountBase.Output","VCAmountBaseMix.Foreground"],
+        ["VCAmountBaseMix.Output","VCAmountMix.Background"],
+        ["VCAmount.Output","VCAmountMix.Foreground"]
+      ],
+      "curves":{
+        "pop":{"type":"BezierSpline","handle_space":"relative","keys":[
+          {"f":66,"v":0.071,"rh":[1.5,0]},
+          {"f":71,"v":0.101,"lh":[-1.5,0],"rh":[2,0]},
+          {"f":78,"v":0.084,"lh":[-2,0]}
+        ]}
+      },
+      "preserve_onsets_timeline":[79,83,88,93]
+    },
+    {"id":"grade","op":"color.cdl","target":"s3","node":1,"expect_label":"Lab Balance 01","label":"Lab Tone B","slope":[1.010,1.008,1.014],"offset":[0.003,0.003,0.003],"power":[1.035,1.035,1.035],"saturation":0.96},
+    {"id":"card-y","op":"edit.transform","target":{"asset":"card","track":"V2","frames":[122,272]},"tilt":-20},
+    {"id":"tone-level","op":"audio.clip_gain","target":{"asset":"trial-tone","track":"A2","frames":[0,324]},"expect_db":-14,"db":-20}
+  ],
+  "policy":{"copy_only":true,"forbid_release":true,"allow_network":false,"on_mismatch":"stop","max_revision_rounds":2},
+  "review":{"readback":["time_map","cue_text","keyframes","node_graph","audio_gain"],"sample_frames":[0,1,13,17,18,78,79,83,84,88,93,114,115,122,132,215,323],"require_human":["speech","style","skin","rights"]}
+}
