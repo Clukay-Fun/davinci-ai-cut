@@ -45,7 +45,11 @@ def context(folder, state):
     plan = load(folder / "edit-plan.json")
     require(digest(plan) == state["plan"], "计划被更改")
     tm = TimelineMap.from_dict(load(Path(bundle["timeline"])))
-    if plan.get("schema_version") == "2.1":
+    if plan.get("schema_version") == "2.2":
+        from davinci_ai_cut.color_grade import validate_grades
+
+        action = validate_grades(plan, tm, state["run"], state["baseline"])
+    elif plan.get("schema_version") == "2.1":
         from davinci_ai_cut.subtitle_style.captions import validate_captions
 
         action = validate_captions(plan, bundle, tm, state["run"], state["baseline"])
@@ -95,12 +99,13 @@ def request_for(folder, state, bundle, tm, op):
     assigned = "rebind" if restored else "bind"
     project = restore if restored else state["project"]
     captions = op.get("schema_version") == "2.1"
-    control = op["operations"][0] if captions else op
+    color = op.get("schema_version") == "2.2"
+    control = op["operations"][0] if captions or color else op
     q = dict(
         run=state["run"],
         project=project,
         plan=state["plan"],
-        operation="caption-set" if captions else control["id"],
+        operation="caption-set" if captions else "color-set" if color else control["id"],
         revision=1,
         request=secrets.token_hex(16),
         step=step,
@@ -117,12 +122,16 @@ def request_for(folder, state, bundle, tm, op):
         video=bundle["video"],
         xml=bundle["fcpxml"],
         stamp=state["run"] + "-" + state["plan"],
-        saturation=1 if captions else control["saturation"],
+        saturation=1 if captions or color else control["saturation"],
         label="DAC_" + state["run"][:12],
         enabled=step not in ("bypass", "restored"),
         reconcile=state["attempt"] > 0,
         graded=step in ("apply", "after", "backup", "restore", "rebind", "bypass", "restored"),
     )
+    if color and q["graded"]:
+        q["colors"] = [
+            dict(index=v["segment"] + 1, label=v["label"], **v["params"]) for v in op["operations"]
+        ]
     if captions:
         q["enabled"] = True
         if (q["graded"] and step != "apply") or step == "materialize":
@@ -179,7 +188,7 @@ def request_for(folder, state, bundle, tm, op):
                 timeline=previous["timeline"],
                 objects=previous["objects"],
                 origin=int(previous["origin"]),
-                initialLabel=previous["label"],
+                initialLabel=previous.get("label", ""),
             )
     if step in RENDERS:
         path = output(folder, step)
@@ -246,15 +255,20 @@ def check_receipt(q, r):
         require(
             r["timeline"] != q["parent"] and int(r["origin"]) == q["parentOrigin"], "副本不独立"
         )
-    require(
-        r.get("balance")
-        and r.get("balance") == q.get("balance", r["balance"])
-        and r.get("enabled") == str(q["enabled"]).lower()
-        and math.isclose(
-            float(r["saturation"]), q["saturation"] if q["graded"] else 1, abs_tol=0.0001
-        ),
-        "调色参数回读不符",
-    )
+    if "colors" in q:
+        from davinci_ai_cut.color_grade.grade import verify_readback
+
+        verify_readback(q, r, ids)
+    else:
+        require(
+            r.get("balance")
+            and r.get("balance") == q.get("balance", r["balance"])
+            and r.get("enabled") == str(q["enabled"]).lower()
+            and math.isclose(
+                float(r["saturation"]), q["saturation"] if q["graded"] else 1, abs_tol=0.0001
+            ),
+            "调色参数回读不符",
+        )
     if "captions" in q:
         require(
             int(r["captions"]) == len(q["captions"])
@@ -262,7 +276,7 @@ def check_receipt(q, r):
             and r["revised"] == str(q["revised"]).lower(),
             "字幕回读不完整",
         )
-    if q["graded"]:
+    if q["graded"] and "colors" not in q:
         require(r.get("label") == q["label"], "调色节点标签不符")
     if step in RENDERS:
         require(
@@ -303,7 +317,11 @@ def advance(folder, send=bridge.call):
             if step == "verify":
                 from .verify import verify
 
-                if ctx[-1].get("schema_version") == "2.1":
+                if ctx[-1].get("schema_version") == "2.2":
+                    from davinci_ai_cut.color_grade.check import verify_grades
+
+                    proof = verify_grades(folder, *ctx)
+                elif ctx[-1].get("schema_version") == "2.1":
                     from davinci_ai_cut.subtitle_style.evidence import inspect
 
                     proof = inspect(folder, *ctx)
@@ -403,3 +421,22 @@ def advance(folder, send=bridge.call):
                 partial=response,
             )
         return state
+
+
+def authorize_switch(folder, send=bridge.call):
+    """Under the writer lock recheck an idle, finished task before creating its successor."""
+    old = current(folder)
+    require(
+        old["phase"] == "done" and old["status"] == "verified" and old.get("proof"),
+        "前任务尚未完成",
+    )
+    last = "restored" if "restored" in old["receipts"] else "after"
+    q = request_for(folder, old | {"phase": last}, *context(folder, old))
+    q["step"] = "inspect"
+    for key in ("filename", "directory", "exists", "job"):
+        q.pop(key, None)
+    r = send(q)
+    if r.get("error") == "busy":
+        raise bridge.Waiting("前任务仍在渲染")
+    check_receipt(q, r)
+    return {"project": q["project"], "request": q["request"]}
