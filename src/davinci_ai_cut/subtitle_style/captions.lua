@@ -5,6 +5,7 @@ local function captions(timeline)
     local create=q.step=="apply"
     local change=q.step=="bypass"
     local prefix="Caption"..q.run:sub(1,8)
+    out.cards=0
     out.portraits=0
     out.moves=0
     out.captions=0
@@ -32,7 +33,7 @@ local function captions(timeline)
         check(not new or create,"missing_comp")
         local comp
         local activate=new or (change and (function()
-            if q.testPortrait then return false end
+            if q.testPortrait or q.replaceImage then return false end
             for _,row in ipairs(rows) do if row.cue==style.revision.cue then return true end end
             return false
         end)())
@@ -90,6 +91,12 @@ local function captions(timeline)
             for _,m in ipairs(portraits) do
                 chain=portraitLayer(m,node,comp,chain,offset,spline)
                 col=col+3
+            end
+            for _,m in ipairs(q.cards or {}) do
+                if m.segment==i-1 then
+                    chain=cardLayer(m,node,comp,chain,offset,spline)
+                    col=col+4
+                end
             end
             for _,row in ipairs(rows) do
                 if style.plate>0 then
@@ -158,6 +165,9 @@ local function captions(timeline)
         end
         for _,m in ipairs(portraits) do
             chain=portraitLayer(m,nil,comp,chain,offset)
+        end
+        for _,m in ipairs(q.cards or {}) do
+            if m.segment==i-1 then chain=cardLayer(m,nil,comp,chain,offset) end
         end
         local function source(n) return n:GetConnectedOutput():GetTool().Name end
         local function gate(id,fg,a,b)

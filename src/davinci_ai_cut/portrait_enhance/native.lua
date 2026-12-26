@@ -101,7 +101,7 @@ local function portraitLayer(op,node,comp,chain,offset,spline)
     if q.testPortrait and q.step=="bypass" and same(mix:GetInput("Blend"),op.mix) then
         mix.Blend=0
     end
-    check(same(mix:GetInput("Blend"),q.revised and 0 or op.mix),"skin_strength")
+    check(same(mix:GetInput("Blend"),q.testPortrait and q.revised and 0 or op.mix),"skin_strength")
     out.portraits=out.portraits+1
     return gate.Name
 end

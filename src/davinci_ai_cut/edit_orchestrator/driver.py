@@ -45,7 +45,7 @@ def context(folder, state):
     plan = load(folder / "edit-plan.json")
     require(digest(plan) == state["plan"], "计划被更改")
     tm = TimelineMap.from_dict(load(Path(bundle["timeline"])))
-    if plan.get("schema_version") in ("2.3", "2.4"):
+    if plan.get("schema_version") in ("2.3", "2.4", "2.5"):
         from .sequence import validate_sequence
 
         action = validate_sequence(plan, bundle, tm, state["run"], state["baseline"])
@@ -59,6 +59,10 @@ def context(folder, state):
         action = validate_captions(plan, bundle, tm, state["run"], state["baseline"])
     else:
         action = validate(plan, state["run"], state["baseline"], tm)
+    if action.get("cards"):
+        from davinci_ai_cut.visual_insert.assets import stage as stage_art
+
+        stage_art(folder, action, tm)
     require(state["project"] == "DAC_" + state["run"], "任务工程名冲突")
     for name, identity in state["artifacts"].items():
         require(
@@ -102,7 +106,7 @@ def request_for(folder, state, bundle, tm, op):
     base = step in ("prepare", "before", "checkpoint")
     assigned = "rebind" if restored else "bind"
     project = restore if restored else state["project"]
-    composite = op.get("schema_version") in ("2.3", "2.4")
+    composite = op.get("schema_version") in ("2.3", "2.4", "2.5")
     captions = op.get("schema_version") == "2.1" or composite
     color = op.get("schema_version") == "2.2"
     control = op["operations"][0] if captions or color else op
@@ -170,6 +174,14 @@ def request_for(folder, state, bundle, tm, op):
                 from .sequence import enrich
 
                 enrich(q, op)
+                if op.get("cards"):
+                    from davinci_ai_cut.visual_insert.cards import bundle_cards
+
+                    bundle_cards(q, op, folder)
+                    if "images" in q and step not in ("materialize", "rebind"):
+                        q["imageIdentity"] = receipts["rebind" if restored else "materialize"][
+                            "pictures"
+                        ]
             q["revised"] = step in ("bypass", "restored")
     if state["status"] == "inflight":
         q["reconcile"] = True
@@ -336,7 +348,11 @@ def advance(folder, send=bridge.call):
             if step == "verify":
                 from .verify import verify
 
-                if ctx[-1].get("schema_version") == "2.4":
+                if ctx[-1].get("schema_version") == "2.5":
+                    from davinci_ai_cut.visual_insert.check import compare_art
+
+                    proof = compare_art(folder, *ctx, state["preview"])
+                elif ctx[-1].get("schema_version") == "2.4":
                     from davinci_ai_cut.portrait_enhance.check import compare_portrait
 
                     proof = compare_portrait(folder, *ctx, state["preview"])
@@ -355,10 +371,10 @@ def advance(folder, send=bridge.call):
                 return state
             if (
                 step == "backup"
-                and ctx[-1].get("schema_version") in ("2.1", "2.3", "2.4")
+                and ctx[-1].get("schema_version") in ("2.1", "2.3", "2.4", "2.5")
                 and "preview" not in state
             ):
-                if ctx[-1]["schema_version"] in ("2.3", "2.4"):
+                if ctx[-1]["schema_version"] in ("2.3", "2.4", "2.5"):
                     from .sequence import preview
                 else:
                     from davinci_ai_cut.subtitle_style.evidence import preview
@@ -411,6 +427,7 @@ def advance(folder, send=bridge.call):
                 and "captions" in q
                 and "revision" not in q["style"]
                 and not q.get("testPortrait")
+                and not q.get("replaceImage")
             ):
                 context(folder, state)
                 save(
