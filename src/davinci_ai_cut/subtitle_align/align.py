@@ -9,9 +9,11 @@ from math import ceil, floor
 from davinci_ai_cut.common.errors import InputMediaError
 from davinci_ai_cut.common.srt import Cue, format_srt
 from davinci_ai_cut.common.time_math import format_fraction as fmt
+from davinci_ai_cut.common.time_math import nearest_frame
 from davinci_ai_cut.fcpxml_builder import TimelineMap
 
 from .evidence import Point, display_end, read_evidence
+from .layout import layout, line_limit, width
 from .text import Step, match_units, normalized, script_units
 
 SCHEMA_VERSION = "1.0"
@@ -127,11 +129,13 @@ def align_script(
     *,
     srt: bool = False,
     max_gap_ms: int = 800,
+    max_line_width: int | None = None,
 ) -> tuple[str, dict]:
     """从已审计的 ASR 起点映射字幕；磁盘文件身份核验由 CLI 封装执行。"""
     if type(max_gap_ms) is not int or max_gap_ms <= 0:
         raise InputMediaError("--max-gap-ms 必须为正整数。")
     gap = Fraction(max_gap_ms, 1000)
+    limit = line_limit(timeline.source, max_line_width)
     units = script_units(script, srt=srt)
     points, regions = read_evidence(transcript, timeline.source)
     heard = "".join(p.key for p in points)
@@ -165,10 +169,9 @@ def align_script(
             }
         )
 
-    def emit(group: list[Step]) -> None:
+    def emit(group: list[Step], wrap: int | None, release: Fraction, method: str) -> None:
         lo, hi = group[0].lo, group[-1].hi
         start = points[lo].time
-        release, method = display_end(points, hi, regions)
         # 最后一个字的显示余量可能触及剪口，仅使用含已匹配起点的片段。
         parts = timeline.map_source_range(start, release)
         detail = _detail(group, points, timeline)
@@ -184,11 +187,19 @@ def align_script(
         if _line(group[0]) != _line(group[-1]):
             differences.append({"kind": "shared_onset", **detail})
         index = len(cues) + 1
-        cues.append(Cue(index, Fraction(first_ms, 1000), Fraction(stop_ms, 1000), detail["script"]))
+        text = detail["script"]
+        if wrap is not None:
+            pos = sum(len(s.unit.text) for s in group[:wrap])
+            text = text[:pos] + "\n" + text[pos:]
+        widths = [width(line) for line in text.splitlines()]
+        cues.append(Cue(index, Fraction(first_ms, 1000), Fraction(stop_ms, 1000), text))
         captions.append(
             {
                 "index": index,
                 **detail,
+                "display_text": text,
+                "line_widths": widths,
+                "layout_overflow": bool(limit and (max(widths) > limit or len(widths) > 2)),
                 "segment_index": piece.segment_index,
                 "last_token_onset": fmt(points[hi - 1].time),
                 "source_end": fmt(piece.source_end),
@@ -198,6 +209,16 @@ def align_script(
                 "end_ms": stop_ms,
             }
         )
+
+    def emit_group(group: list[Step], segment: int) -> None:
+        hi = group[-1].hi
+        release, method = display_end(points, hi, regions)
+        end = min(release, timeline.kept_segments[segment].source_end)
+        for part, wrap in layout(group, points, limit, end):
+            if part[-1].hi == hi:
+                emit(part, wrap, release, method)
+            else:
+                emit(part, wrap, points[part[-1].hi].time, "next_token_onset")
 
     group = []
     for i, step in enumerate(steps):
@@ -212,12 +233,12 @@ def align_script(
             or segment != decisions[i - 1][1]
             or points[step.lo].time - points[group[-1].hi - 1].time > gap
         ):
-            emit(group)
+            emit_group(group, decisions[i - 1][1])
             group = []
         if accepted:
             group.append(step)
     if group:
-        emit(group)
+        emit_group(group, decisions[-1][1])
 
     fallback = sorted({p.token_id for p in points if p.fallback})
     report = {
@@ -227,10 +248,14 @@ def align_script(
         "timeline_name": timeline.timeline_name,
         "edited_duration": fmt(timeline.edited_duration),
         "max_gap_ms": max_gap_ms,
+        "max_line_width": limit,
+        "timeline_fps": fmt(timeline.fps),
+        "first_cue_frame": nearest_frame(cues[0].start, timeline.fps) if cues else None,
         "summary": {
             "script_line_count": len({u.line for u in units}),
             "token_count": len(transcript["tokens"]),
             "cue_count": len(cues),
+            "layout_overflow_indices": [c["index"] for c in captions if c["layout_overflow"]],
             "difference_counts": dict(Counter(d["kind"] for d in differences)),
             "normalized_count": len(equivalents),
         },
@@ -243,6 +268,7 @@ def align_script(
             "重复口播根据相邻复述或与已匹配段连续四字以上相同标记，均需人工复核。",
             "补盲 token 保留并标记来源。字幕结束为估计显示边界，不能用作语音终点或裁切依据。",
             "同一 token 的多字共享起点。没有时间证据的文案不插值，不生成字幕。",
+            "行宽为全角字估算值，实际显示须检查字体、字号与边距。首条帧号相对时间线起点，按最近帧估算。",
         ],
     }
     return format_srt(cues), report

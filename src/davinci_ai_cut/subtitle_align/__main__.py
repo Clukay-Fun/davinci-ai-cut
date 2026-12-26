@@ -25,6 +25,11 @@ def configure_parser(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--max-gap-ms", type=int, default=800, help="超过此起点间隔时另起字幕，默认 800ms"
     )
+    parser.add_argument(
+        "--max-line-width",
+        type=int,
+        help="每行估算全角字宽，竖屏默认 9，其他默认 0（保持原分行）。实际效果取决于字幕样式",
+    )
     parser.add_argument("--overwrite", action="store_true", help="允许替换已有输出")
 
 
@@ -42,6 +47,7 @@ def run_command(args: argparse.Namespace) -> int:
         timeline,
         srt=args.script.suffix.lower() == ".srt",
         max_gap_ms=args.max_gap_ms,
+        max_line_width=args.max_line_width,
     )
     report["inputs"] = [str(path.resolve()) for path in inputs]
     files = {report_path: json_text(report)}
@@ -56,6 +62,16 @@ def run_command(args: argparse.Namespace) -> int:
         f"已生成 {len(report['cues'])} 条字幕，{len(report['differences'])} 处差异，"
         f"报告 {report_path}"
     )
+    print(
+        f"Resolve 首条字幕左缘应在时间线起点后 {report['cues'][0]['start_ms']} ms"
+        f"（{timeline.fps} fps，约 +{report['first_cue_frame']} 帧）。"
+        "导入后核对位置，已对齐时无需再偏移。"
+    )
+    if overflow := report["summary"]["layout_overflow_indices"]:
+        print(
+            f"以下字幕无法在保留原文与时间证据的同时满足排版限制，请复核 {overflow}",
+            file=sys.stderr,
+        )
     return 0
 
 

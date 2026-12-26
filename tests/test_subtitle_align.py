@@ -296,3 +296,98 @@ def test_do_not_accept_substring_of_larger_amount(written, spoken):
     assert [c.text for c in parse_srt(srt)] == ["需要"]
     assert any(d["script"] == written and d["kind"] == "missing" for d in report["differences"])
     assert any(d["heard"] == spoken for d in report["differences"])
+
+
+def test_portrait_wrap_keeps_script_timing_and_first_import_frame():
+    script = "今天我们准备汇出30万元人民币\n明天见"
+    words = "今天我们准备汇出三十万元人民币明天见"
+    data, timeline = _inputs(
+        words, times=[1534 + i * 180 for i in range(len(words))], offset=60, cuts=((0, 1000),)
+    )
+    old, _ = align_script(script, data, timeline)
+    timeline.source.update(display_width=1080, display_height=1920)
+    new, report = align_script(script, data, timeline)
+    assert report["timeline_fps"] == "30/1"
+    assert report["first_cue_frame"] == 18
+    assert report["cues"][0]["start_ms"] == 594
+    assert report["max_line_width"] == 9
+    assert report["summary"]["layout_overflow_indices"] == []
+    assert parse_srt(new)[0].text == "今天我们准备汇出\n30万元人民币"
+    for before, after, record in zip(parse_srt(old), parse_srt(new), report["cues"], strict=True):
+        assert (after.start, after.end) == (before.start, before.end)
+        assert after.text.replace("\n", "") == before.text == record["script"]
+        assert after.text == record["display_text"]
+        assert max(record["line_widths"]) <= 9
+    assert align_script(script, data, timeline, max_line_width=0)[0] == old
+    timeline.source.update(display_width=1920, display_height=1080)
+    assert align_script(script, data, timeline)[0] == old
+
+
+def test_wrap_prefers_punctuation_and_native_pauses_without_breaking_words():
+    srt, report = align_script(
+        "你好，Codex！\n集合时请带上雨伞",
+        *_inputs(
+            ["你", "好", "Codex", *"集合时请带上雨伞"],
+            times=[0, 120, 300, 500, 620, 740, 1100, 1220, 1340, 1460, 1580],
+        ),
+        max_line_width=5,
+    )
+    assert [c.text for c in parse_srt(srt)] == ["你好，\nCodex！", "集合时\n请带上雨伞"]
+    assert report["cues"][0]["line_widths"] == [3, 3.75]
+
+
+def test_long_caption_splits_on_evidence_only_and_respects_cut_and_offset():
+    script = "大家好，今天一起看看春天的风景"
+    words = script.replace("，", "")
+    times = [0, 90, 210, 570, 700, 790, 900, 1040, 1160, 1500, 1640, 1820, 2000, 2160]
+    data, timeline = _inputs(words, times=times, cuts=((1300, 1500),), offset=20)
+    srt, report = align_script(script, data, timeline, max_line_width=4)
+    cues = parse_srt(srt)
+    assert len(cues) >= 3
+    assert "".join(c.text.replace("\n", "") for c in cues) == script
+    assert cues[0].text == "大家好，"
+    assert cues[0].end == cues[1].start == F(590, 1000)
+    assert report["cues"][0]["display_end_method"] == "next_token_onset"
+    for cue, record in zip(cues, report["cues"], strict=True):
+        assert (
+            cue.start
+            == timeline.map_source_time(F(times[record["token_ids"][0]] + 20, 1000)).timeline_time
+        )
+        assert len(timeline.map_timeline_range(cue.start, cue.end)) == 1
+        assert len(cue.text.splitlines()) <= 2 and max(record["line_widths"]) <= 4
+    assert all(a.end <= b.start for a, b in pairwise(cues))
+
+
+@pytest.mark.parametrize("token", ["HelloWorld", "一个起点不可拆分"])
+def test_unbreakable_caption_is_preserved_and_flagged(token):
+    srt, report = align_script(token, *_inputs([token]), max_line_width=3)
+    (cue,) = parse_srt(srt)
+    assert cue.text == token
+    assert report["summary"]["layout_overflow_indices"] == [1]
+
+
+def test_multichar_token_can_wrap_but_never_creates_an_onset():
+    srt, report = align_script(
+        "甲乙丙丁戊己庚辛", *_inputs(["甲乙丙丁", "戊己庚辛"], times=[0, 540]), max_line_width=2
+    )
+    a, b = parse_srt(srt)
+    assert (a.text, b.text) == ("甲乙\n丙丁", "戊己\n庚辛")
+    assert a.end == b.start == F(54, 100)
+    assert not report["summary"]["layout_overflow_indices"]
+
+
+def test_no_new_cue_if_rounding_would_lose_last_token_at_cut():
+    script = "一二三四五"
+    srt, report = align_script(
+        script,
+        *_inputs(["一二三四", "五"], times=[700, 999], cuts=((1000, 1200),)),
+        max_line_width=2,
+    )
+    (cue,) = parse_srt(srt)
+    assert cue.text == script and cue.end == 1
+    assert report["summary"]["layout_overflow_indices"] == [1]
+
+
+def test_invalid_line_limit():
+    with pytest.raises(DavinciAiCutError, match="max-line-width"):
+        align_script("甲", *_inputs("甲"), max_line_width=-1)
