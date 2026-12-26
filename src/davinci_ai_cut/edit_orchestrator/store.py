@@ -80,24 +80,33 @@ def current(folder):
     return state
 
 
-def submit(bundle, folder, limit=2, saturation=0.35):
+def submit(bundle, folder, limit=2, saturation=0.35, *, captions=None):
     require(folder.absolute() == folder.resolve(), "任务路径不得包含链接")
     folder = folder.absolute()
     require(type(limit) is int and 0 <= limit <= 10, "重试上限须为 0–10")
     hashes, tm = admit(bundle)
     baseline = digest([bundle, hashes])
+
+    def make_plan(run):
+        if captions is None:
+            return build(run, baseline, tm, saturation)
+        from davinci_ai_cut.subtitle_style import design
+
+        require(saturation == 0.35, "字幕任务与 16-A 试色不能混用")
+        return design(bundle, tm, run, baseline, captions)
+
     if folder.exists():
         old = current(folder)
         require(
             old["baseline"] == baseline
             and old["limit"] == limit
-            and old["plan"] == digest(build(old["run"], baseline, tm, saturation)),
+            and old["plan"] == digest(make_plan(old["run"])),
             "请求冲突，禁止复用历史目录",
         )
         require(digest(load(folder / "edit-plan.json")) == old["plan"], "计划被替换")
         return old
     run = secrets.token_hex(16)
-    plan = build(run, baseline, tm, saturation)
+    plan = make_plan(run)
     folder.mkdir(mode=0o700, parents=True)
     private(folder)
     publish(folder / "inputs.json", bundle)

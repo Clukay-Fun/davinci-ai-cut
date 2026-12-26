@@ -1,0 +1,123 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "font",
+    "face",
+    "size",
+    "y",
+    "fill",
+    "accent",
+    "plate",
+    "stroke",
+    "shadow",
+    "animated",
+    "focus",
+    "reason"
+  ],
+  "properties": {
+    "font": {
+      "type": "string",
+      "pattern": "^Source Han (Sans|Serif) SC$"
+    },
+    "face": {
+      "type": "string",
+      "pattern": "^(Regular|Bold|Medium)$"
+    },
+    "size": {
+      "type": "number",
+      "minimum": 0.04,
+      "maximum": 0.127
+    },
+    "y": {
+      "type": "number",
+      "minimum": 0.17,
+      "maximum": 0.34
+    },
+    "fill": {
+      "type": "string",
+      "pattern": "^#[0-9A-Fa-f]{6}$"
+    },
+    "accent": {
+      "type": "string",
+      "pattern": "^#[0-9A-Fa-f]{6}$"
+    },
+    "plate": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 0.9
+    },
+    "stroke": {
+      "type": "number",
+      "minimum": 0.005,
+      "maximum": 0.035
+    },
+    "shadow": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 5
+    },
+    "animated": {
+      "type": "array",
+      "maxItems": 500,
+      "items": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 9999
+      }
+    },
+    "focus": {
+      "type": "array",
+      "maxItems": 500,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "cue",
+          "word",
+          "zoom"
+        ],
+        "properties": {
+          "cue": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9999
+          },
+          "word": {
+            "type": "string",
+            "pattern": "^[^\\x00-\\x1f]{1,20}$"
+          },
+          "zoom": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 1.22
+          }
+        }
+      }
+    },
+    "reason": {
+      "type": "string",
+      "pattern": "^[^\\x00-\\x1f]{1,200}$"
+    },
+    "revision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cue",
+        "fill"
+      ],
+      "properties": {
+        "cue": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9999
+        },
+        "fill": {
+          "type": "string",
+          "pattern": "^#[0-9A-Fa-f]{6}$"
+        }
+      }
+    }
+  }
+}

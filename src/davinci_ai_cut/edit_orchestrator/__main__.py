@@ -16,6 +16,7 @@ def configure_parser(parser):
     start = commands.add_parser("submit", help="核验 V1 输入并持久化安全控制任务")
     start.add_argument("--inputs", type=Path, required=True)
     start.add_argument("--saturation", type=float, default=0.35)
+    start.add_argument("--captions", type=Path, help="用模块 12 样式生成原生字幕和重开对照")
     start.add_argument("--retries", type=int, default=2)
     commands.add_parser("status", help="查看本机进度")
     commands.add_parser("create", help="从 Resolve 本地项目管理器创建独立工程")
@@ -67,7 +68,13 @@ def run_command(args: argparse.Namespace):
     try:
         match args.operation:
             case "submit":
-                state = submit(load(args.inputs), folder, args.retries, args.saturation)
+                state = submit(
+                    load(args.inputs),
+                    folder,
+                    args.retries,
+                    args.saturation,
+                    captions=load(args.captions) if args.captions else None,
+                )
             case "create":
                 state = create(folder)
             case "note":

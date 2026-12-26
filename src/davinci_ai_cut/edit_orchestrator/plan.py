@@ -43,7 +43,7 @@ def _check(value, schema, field="plan"):
     if kind == "object":
         require(
             schema["additionalProperties"] is False
-            and set(value) == set(schema["properties"]) == set(schema["required"]),
+            and set(schema["required"]) <= set(value) <= set(schema["properties"]),
             f"字段错误 {field}",
         )
         for key, v in value.items():

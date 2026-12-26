@@ -2,6 +2,7 @@
 
 import math
 import secrets
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -20,6 +21,7 @@ STEPS = (
     "checkpoint",
     "duplicate",
     "apply",
+    "materialize",
     "after",
     "backup",
     "restore",
@@ -43,7 +45,12 @@ def context(folder, state):
     plan = load(folder / "edit-plan.json")
     require(digest(plan) == state["plan"], "计划被更改")
     tm = TimelineMap.from_dict(load(Path(bundle["timeline"])))
-    action = validate(plan, state["run"], state["baseline"], tm)
+    if plan.get("schema_version") == "2.1":
+        from davinci_ai_cut.subtitle_style.captions import validate_captions
+
+        action = validate_captions(plan, bundle, tm, state["run"], state["baseline"])
+    else:
+        action = validate(plan, state["run"], state["baseline"], tm)
     require(state["project"] == "DAC_" + state["run"], "任务工程名冲突")
     for name, identity in state["artifacts"].items():
         require(
@@ -87,11 +94,13 @@ def request_for(folder, state, bundle, tm, op):
     base = step in ("prepare", "before", "checkpoint")
     assigned = "rebind" if restored else "bind"
     project = restore if restored else state["project"]
+    captions = op.get("schema_version") == "2.1"
+    control = op["operations"][0] if captions else op
     q = dict(
         run=state["run"],
         project=project,
         plan=state["plan"],
-        operation=op["id"],
+        operation="caption-set" if captions else control["id"],
         revision=1,
         request=secrets.token_hex(16),
         step=step,
@@ -100,7 +109,7 @@ def request_for(folder, state, bundle, tm, op):
         copy="Edit",
         active="Source" if base else "Edit",
         count=1 if base else 2,
-        index=op["segment"] + 1,
+        index=control["segment"] + 1,
         spans=segments(tm),
         rate=f"{float(tm.fps):.3f}".rstrip("0").rstrip("."),
         width=tm.source["display_width"],
@@ -108,12 +117,36 @@ def request_for(folder, state, bundle, tm, op):
         video=bundle["video"],
         xml=bundle["fcpxml"],
         stamp=state["run"] + "-" + state["plan"],
-        saturation=op["saturation"],
+        saturation=1 if captions else control["saturation"],
         label="DAC_" + state["run"][:12],
         enabled=step not in ("bypass", "restored"),
         reconcile=state["attempt"] > 0,
         graded=step in ("apply", "after", "backup", "restore", "rebind", "bypass", "restored"),
     )
+    if captions:
+        q["enabled"] = True
+        if (q["graded"] and step != "apply") or step == "materialize":
+            q.update(active="Preview", count=3)
+        if q["graded"] or step == "materialize":
+            q["graded"] = False
+            style = op["style"]
+            q["style"] = {
+                k: style[k]
+                for k in ("font", "face", "plate", "stroke", "shadow", "revision", "y")
+                if k in style
+            }
+            q["captions"] = [
+                {k: c[k] for k in ("cue", "start", "end", "segment", "layers")}
+                for c in op["operations"]
+            ]
+            from davinci_ai_cut.subtitle_style.captions import advance_width
+
+            for row in q["captions"]:
+                row["layers"] = [
+                    layer | {"width": advance_width(layer["text"], layer["size"]) * layer["zoom"]}
+                    for layer in row["layers"]
+                ]
+            q["revised"] = step in ("bypass", "restored")
     if state["status"] == "inflight":
         q["reconcile"] = True
     if step != "bind":
@@ -129,8 +162,19 @@ def request_for(folder, state, bundle, tm, op):
                 parentObjects=parent["objects"],
                 parentOrigin=int(parent["origin"]),
             )
+        elif step == "materialize":
+            draft = receipts["apply"]
+            q.update(
+                parent=parent["timeline"],
+                parentObjects=parent["objects"],
+                parentOrigin=int(parent["origin"]),
+                draft=draft["timeline"],
+                draftObjects=draft["objects"],
+                exportDir=tempfile.mkdtemp(dir=folder, prefix="fusion-"),
+            )
         elif step != "rebind":
-            previous = parent if base else receipts["rebind" if restored else "duplicate"]
+            key = "materialize" if captions and step != "apply" else "duplicate"
+            previous = parent if base else receipts["rebind" if restored else key]
             q.update(
                 timeline=previous["timeline"],
                 objects=previous["objects"],
@@ -198,7 +242,7 @@ def check_receipt(q, r):
             == (q["timeline"], q["objects"], q["origin"]),
             "对象已改变",
         )
-    if step == "duplicate":
+    if step in ("duplicate", "materialize"):
         require(
             r["timeline"] != q["parent"] and int(r["origin"]) == q["parentOrigin"], "副本不独立"
         )
@@ -211,6 +255,13 @@ def check_receipt(q, r):
         ),
         "调色参数回读不符",
     )
+    if "captions" in q:
+        require(
+            int(r["captions"]) == len(q["captions"])
+            and int(r["layers"]) == sum(len(c["layers"]) for c in q["captions"])
+            and r["revised"] == str(q["revised"]).lower(),
+            "字幕回读不完整",
+        )
     if q["graded"]:
         require(r.get("label") == q["label"], "调色节点标签不符")
     if step in RENDERS:
@@ -252,10 +303,25 @@ def advance(folder, send=bridge.call):
             if step == "verify":
                 from .verify import verify
 
-                proof = verify(folder, *ctx)
+                if ctx[-1].get("schema_version") == "2.1":
+                    from davinci_ai_cut.subtitle_style.evidence import inspect
+
+                    proof = inspect(folder, *ctx)
+                else:
+                    proof = verify(folder, *ctx)
                 context(folder, state)
                 save(folder, state, "decoded", phase="done", status="verified", proof=proof)
                 return state
+            if (
+                step == "backup"
+                and ctx[-1].get("schema_version") == "2.1"
+                and "preview" not in state
+            ):
+                from davinci_ai_cut.subtitle_style.evidence import preview
+
+                evidence = preview(folder, ctx[1], ctx[-1])
+                context(folder, state)
+                save(folder, state, "checked_preview", preview=evidence)
             q = request_for(folder, state, *ctx)
             save(folder, state, "intent", status="inflight", request=q["request"], error="")
             response = send(q)
@@ -270,6 +336,21 @@ def advance(folder, send=bridge.call):
             if response.get("error") == "busy":
                 raise bridge.Waiting("Resolve 正在渲染")
             check_receipt(q, response)
+            if step == "prepare":
+                # The media importer can settle after SaveProject returns. Only repeat
+                # the save within this same locked import, rechecking all identities.
+                follow = q | dict(
+                    step="confirmImport",
+                    request=secrets.token_hex(16),
+                    timeline=response["timeline"],
+                    origin=int(response["origin"]),
+                    objects=response["objects"],
+                    balance=response["balance"],
+                )
+                save(folder, state, "imported", import_receipt=response, request=follow["request"])
+                result = send(follow)
+                check_receipt(follow, result)
+                response["confirmed"] = result["request"]
             if step in RENDERS and response["render"] != "Complete":
                 save(folder, state, "poll", status="rendering", job=response["job"])
                 return state
@@ -280,13 +361,29 @@ def advance(folder, send=bridge.call):
                 item = fingerprint(output(folder, step))
                 require(item["size"] > 0, "产物为空")
                 artifacts[step] = item
+            next_step = STEPS[STEPS.index(step) + 1]
+            if step == "backup" and "captions" in q and "revision" not in q["style"]:
+                context(folder, state)
+                save(
+                    folder,
+                    state,
+                    "caption_delivery",
+                    phase="done",
+                    status="verified",
+                    receipts={**state["receipts"], step: response},
+                    artifacts=artifacts,
+                    proof={**state["preview"], "reopen": "not_tested"},
+                )
+                return state
+            if step == "apply" and "captions" not in q:
+                next_step = "after"
             save(
                 folder,
                 state,
                 "confirmed",
                 receipts={**state["receipts"], step: response},
                 status="ready",
-                phase=STEPS[STEPS.index(step) + 1],
+                phase=next_step,
                 attempt=0,
                 job=None,
                 artifacts=artifacts,

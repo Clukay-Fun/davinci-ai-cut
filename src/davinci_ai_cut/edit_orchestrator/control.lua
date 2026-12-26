@@ -85,7 +85,7 @@ local function prepare(pm,p)
 end
 local function grade(item)
     local graph=item:GetNodeGraph()
-    check(graph and graph:GetNumNodes()==1 and item:GetFusionCompCount()==0, "unexpected_graph")
+    check(graph and graph:GetNumNodes()==1 and (q.captions or item:GetFusionCompCount()==0), "unexpected_graph")
     local function read()
         local c=item:GetCDL(1)
         check(c and c.Saturation and c.Slope and c.Offset and c.Power,"missing_cdl")
@@ -97,7 +97,7 @@ local function grade(item)
     end
     local c=read()
     if q.balance then check(q.balance==out.balance,"balance_changed") end
-    if q.step=="apply" then
+    if q.step=="apply" and not q.captions then
         check(out.enabled and (out.label==q.label or out.label==q.initialLabel), "foreign_node")
         if out.label~=q.label then
             check(same(out.saturation,1),"unexpected_grade")
@@ -110,7 +110,7 @@ local function grade(item)
             out.partial="cdl"
         end
     end
-    if q.step=="bypass" then
+    if q.step=="bypass" and not q.captions then
         check(out.label==q.label and same(out.saturation,q.saturation),"wrong_restored_grade")
         if out.enabled then check(graph:SetNodeEnabled(1,false),"bypass") end
     end
@@ -150,6 +150,7 @@ local function render(p,t)
     out.render=status
     check(status=="Complete" or status=="Ready" or status=="Rendering","render_failed")
 end
+--@captions
 local function run()
     local pm=resolve:GetProjectManager()
     local p=pm:GetCurrentProject()
@@ -180,7 +181,10 @@ local function run()
     else
         check(q.uid,"unbound")
     end
-    if q.step=="prepare" then prepare(pm,p) end
+    if q.step=="prepare" then
+        check(resolve:OpenPage("edit"),"edit_page")
+        prepare(pm,p)
+    end
     local t=p:GetCurrentTimeline()
     check(t,"missing_timeline")
     if q.step=="duplicate" and p:GetTimelineCount()==1 then
@@ -193,14 +197,37 @@ local function run()
         check(p:SetCurrentTimeline(clone),"select_duplicate")
         t=p:GetCurrentTimeline()
     end
+    if q.step=="materialize" then
+        check(q.captions and q.exportDir and (p:GetTimelineCount()==2 or p:GetTimelineCount()==3),"invalid_publish")
+        local base=p:GetTimelineByIndex(1)
+        local draft=p:GetTimelineByIndex(2)
+        check(identity(base)==q.parent and identity(draft)==q.draft and base:GetName()==q.base and draft:GetName()==q.copy,"stale_source")
+        stamp(base,false)
+        stamp(draft,false)
+        snapshot(base)
+        check(out.objects==q.parentObjects and out.origin==q.parentOrigin,"source_changed")
+        snapshot(draft)
+        check(out.objects==q.draftObjects and out.origin==q.parentOrigin,"draft_changed")
+        captions(draft)
+        q.importDir=q.exportDir
+        q.exportDir=nil
+        if p:GetTimelineCount()==2 then
+            check(identity(t)==q.draft,"stale_draft")
+            local clone=check(base:DuplicateTimeline(q.active),"create_preview")
+            check(p:SetCurrentTimeline(clone),"select_preview")
+            t=p:GetCurrentTimeline()
+        end
+        check(identity(t)~=q.draft and identity(t)~=q.parent,"preview_not_isolated")
+    end
     check(p:GetTimelineCount()==q.count and t:GetName()==q.active,"wrong_timeline")
-    if q.count==2 then
+    if q.count>=2 then
         check(p:GetTimelineByIndex(1):GetName()==q.base and identity(p:GetTimelineByIndex(1))~=identity(t),"not_isolated")
     end
     local item=snapshot(t)
-    stamp(t,q.step=="duplicate")
+    stamp(t,q.step=="duplicate" or q.step=="materialize")
     grade(item)
-    if q.step=="duplicate" or q.step=="apply" or q.step=="bypass" then
+    if q.captions then captions(t) end
+    if q.step=="duplicate" or q.step=="materialize" or q.step=="apply" or q.step=="bypass" or q.step=="confirmImport" then
         check(pm:SaveProject(),"save")
     elseif q.filename and (q.step=="before" or q.step=="after" or q.step=="restored") then
         render(p,t)
