@@ -631,15 +631,16 @@ def analyze_silence(
             reasons=meta_errors,
         )
 
-    # 声学分析完成后、构造最终报告前再次复核源文件身份。
-    verify_source_snapshot_unchanged(snapshot, resolved_video)
-    return analyze_pcm_samples(
+    result = analyze_pcm_samples(
         samples,
         sr,
         transcript_data,
         cfg,
         source_meta=source_meta,
     )
+    # 声学分析完成后、返回最终报告前再次复核源文件身份。
+    verify_source_snapshot_unchanged(snapshot, resolved_video)
+    return result
 
 
 def write_silence_report_output(

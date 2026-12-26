@@ -320,20 +320,32 @@ def require_usable_silence_report(data: SilenceReportResult | dict[str, Any]) ->
     total_samples = source.get("analysis_audio_sample_count") if isinstance(source, dict) else None
     sample_rate = source.get("analysis_audio_sample_rate") if isinstance(source, dict) else None
     video_offset = tm.get("video_offset") if isinstance(tm, dict) else None
-    try:
-        offset_frac = Fraction(video_offset) if isinstance(video_offset, str) else None
-    except (ValueError, ZeroDivisionError):
-        offset_frac = None
+    offset_frac: Fraction | None = None
+    if not isinstance(video_offset, str):
         problems.append("time_mapping.video_offset 必须为合法分数秒字符串。")
+    else:
+        try:
+            offset_frac = Fraction(video_offset)
+        except (ValueError, ZeroDivisionError):
+            offset_frac = None
+            problems.append("time_mapping.video_offset 必须为合法分数秒字符串。")
     if not _is_strict_int(sample_rate) or sample_rate <= 0:
         problems.append("source.analysis_audio_sample_rate 必须为正整数。")
         sample_rate = None
     video_duration = source.get("video_duration") if isinstance(source, dict) else None
-    try:
-        video_duration_frac = Fraction(video_duration) if isinstance(video_duration, str) else None
-    except (ValueError, ZeroDivisionError):
-        video_duration_frac = None
-        problems.append("source.video_duration 必须为合法分数秒字符串。")
+    video_duration_frac: Fraction | None = None
+    if not isinstance(video_duration, str):
+        problems.append("source.video_duration 必须为正数合法分数秒字符串。")
+    else:
+        try:
+            parsed_duration = Fraction(video_duration)
+        except (ValueError, ZeroDivisionError):
+            problems.append("source.video_duration 必须为正数合法分数秒字符串。")
+        else:
+            if parsed_duration <= 0:
+                problems.append("source.video_duration 必须大于 0。")
+            else:
+                video_duration_frac = parsed_duration
     if not _is_strict_int(total_samples) or total_samples < 0:
         problems.append("source.analysis_audio_sample_count 必须为非负整数。")
         total_samples = None

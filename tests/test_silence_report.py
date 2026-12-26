@@ -756,20 +756,159 @@ def test_safety_gates_reject_unknown_schema_and_illegal_cut_ranges() -> None:
 def test_analyze_silence_runs_final_snapshot_recheck(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """R3D-002：停顿分析必须执行读取后和最终输出前两次快照复核。"""
+    """R3D-002：最终源文件快照复核必须严格发生在声学分析完成之后。"""
+    from davinci_ai_cut.silence_report import report as report_mod
+
     video, tr_path, _ = _make_video_and_transcript(tmp_path)
     calls = 0
+    events: list[str] = []
+    orig_analyze_pcm = report_mod.analyze_pcm_samples
+
+    def _wrapped_analyze_pcm(*args: Any, **kwargs: Any) -> Any:
+        events.append("analyze_start")
+        result = orig_analyze_pcm(*args, **kwargs)
+        events.append("analyze_end")
+        return result
 
     def _fail_on_final(_snapshot: Any, _path: Any) -> None:
         nonlocal calls
         calls += 1
+        events.append(f"recheck_{calls}")
         if calls == 2:
             raise InputMediaError("模拟最终快照复核发现源文件已修改")
 
-    monkeypatch.setattr(
-        "davinci_ai_cut.silence_report.report.verify_source_snapshot_unchanged",
-        _fail_on_final,
-    )
+    monkeypatch.setattr(report_mod, "analyze_pcm_samples", _wrapped_analyze_pcm)
+    monkeypatch.setattr(report_mod, "verify_source_snapshot_unchanged", _fail_on_final)
     with pytest.raises(InputMediaError, match="最终快照复核"):
         analyze_silence(video, tr_path)
     assert calls == 2
+    assert events == ["recheck_1", "analyze_start", "analyze_end", "recheck_2"]
+
+
+def _make_minimal_usable_report_dict(
+    *,
+    video_offset: Any = "0/1",
+    video_duration: Any = "1/1",
+    cut_range: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """构造可通过严格准入校验的最小停顿报告字典。"""
+    cuts = [cut_range] if cut_range is not None else []
+    candidates = (
+        [{"candidate_id": 1, "start_sample": 0, "end_sample": 16_000}]
+        if cut_range is not None
+        else []
+    )
+    total_cut_samples = sum(c["end_sample"] - c["start_sample"] for c in cuts)
+    total_cut_dur = Fraction(total_cut_samples, 16_000)
+    return {
+        "schema_version": "1.0",
+        "source": {
+            "source_file_sha256": "a" * 64,
+            "file_size_bytes": 1024,
+            "analysis_audio_sample_rate": 16_000,
+            "analysis_audio_sample_count": 16_000,
+            "video_duration": video_duration,
+        },
+        "time_mapping": {
+            "mappable": True,
+            "video_offset": video_offset,
+        },
+        "usability": {
+            "status": "usable",
+            "usable_for_auto_cut": True,
+            "reasons": [],
+        },
+        "config_snapshot": {"min_cut_ms": 80},
+        "pause_candidates": candidates,
+        "suggested_cut_ranges": cuts,
+        "speech_protection_ranges": [],
+        "uncertain_ranges": [],
+        "summary": {
+            "suggested_cut_count": len(cuts),
+            "suggested_cut_duration": f"{total_cut_dur.numerator}/{total_cut_dur.denominator}",
+            "overlap_with_protection_samples": 0,
+            "overlap_with_uncertain_samples": 0,
+            "overlap_with_guarded_breath_samples": 0,
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("bad_offset", "match"),
+    [
+        ("__MISSING__", "video_offset"),
+        (None, "video_offset"),
+        ("bad", "video_offset"),
+        ("1/0", "video_offset"),
+        (0, "video_offset"),
+        (True, "video_offset"),
+    ],
+)
+def test_require_usable_silence_report_rejects_invalid_video_offset(
+    bad_offset: Any, match: str
+) -> None:
+    """video_offset 缺失、null、非字符串或非法时必须拒绝自动剪辑准入。"""
+    payload = _make_minimal_usable_report_dict(video_offset=bad_offset)
+    if bad_offset == "__MISSING__":
+        del payload["time_mapping"]["video_offset"]
+    with pytest.raises(SilenceReportUnusableError, match=match):
+        require_usable_silence_report(payload)
+
+
+@pytest.mark.parametrize(
+    ("bad_duration", "match"),
+    [
+        ("__MISSING__", "video_duration"),
+        (None, "video_duration"),
+        ("bad", "video_duration"),
+        ("1/0", "video_duration"),
+        (1, "video_duration"),
+        ("0/1", "video_duration"),
+        ("-1/2", "video_duration"),
+    ],
+)
+def test_require_usable_silence_report_rejects_invalid_video_duration(
+    bad_duration: Any, match: str
+) -> None:
+    """video_duration 缺失、null、非法或非正数时必须拒绝自动剪辑准入。"""
+    payload = _make_minimal_usable_report_dict(video_duration=bad_duration)
+    if bad_duration == "__MISSING__":
+        del payload["source"]["video_duration"]
+    with pytest.raises(SilenceReportUnusableError, match=match):
+        require_usable_silence_report(payload)
+
+
+def test_require_usable_silence_report_allows_zero_and_negative_offsets() -> None:
+    """合法的零偏移与负偏移（裁切映射落在有效视频范围内）必须允许通过。"""
+    zero_cut = {
+        "source_candidate_id": 1,
+        "start_sample": 0,
+        "end_sample": 3_200,
+        "duration": "1/5",
+        "wav_start_time": "0/1",
+        "wav_end_time": "1/5",
+        "video_start_time": "0/1",
+        "video_end_time": "1/5",
+    }
+    require_usable_silence_report(
+        _make_minimal_usable_report_dict(
+            video_offset="0/1", video_duration="1/1", cut_range=zero_cut
+        )
+    )
+
+    # offset = -1/16000s, start_sample=1 => video_start_time=0/1, end_sample=3201 => 1/5
+    neg_cut = {
+        "source_candidate_id": 1,
+        "start_sample": 1,
+        "end_sample": 3_201,
+        "duration": "1/5",
+        "wav_start_time": "1/16000",
+        "wav_end_time": "3201/16000",
+        "video_start_time": "0/1",
+        "video_end_time": "1/5",
+    }
+    require_usable_silence_report(
+        _make_minimal_usable_report_dict(
+            video_offset="-1/16000", video_duration="1/1", cut_range=neg_cut
+        )
+    )
