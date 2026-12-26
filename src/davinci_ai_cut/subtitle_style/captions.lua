@@ -5,6 +5,7 @@ local function captions(timeline)
     local create=q.step=="apply"
     local change=q.step=="bypass"
     local prefix="Caption"..q.run:sub(1,8)
+    out.portraits=0
     out.moves=0
     out.captions=0
     out.layers=0
@@ -19,7 +20,7 @@ local function captions(timeline)
     local function color(tool,hex)
         tool.Red1,tool.Green1,tool.Blue1=rgb(hex)
     end
-    local function segment(i,rows,moves)
+    local function segment(i,rows,moves,portraits)
         local item=clips[i]
         local span=q.spans[i]
         if q.importDir and item:GetFusionCompCount()==0 then
@@ -31,6 +32,7 @@ local function captions(timeline)
         check(not new or create,"missing_comp")
         local comp
         local activate=new or (change and (function()
+            if q.testPortrait then return false end
             for _,row in ipairs(rows) do if row.cue==style.revision.cue then return true end end
             return false
         end)())
@@ -84,6 +86,10 @@ local function captions(timeline)
             for _,m in ipairs(moves) do
                 chain=moveLayer(m,node,comp,chain,offset,spline)
                 col=col+2
+            end
+            for _,m in ipairs(portraits) do
+                chain=portraitLayer(m,node,comp,chain,offset,spline)
+                col=col+3
             end
             for _,row in ipairs(rows) do
                 if style.plate>0 then
@@ -150,6 +156,9 @@ local function captions(timeline)
         for _,m in ipairs(moves) do
             chain=moveLayer(m,nil,comp,chain,offset)
         end
+        for _,m in ipairs(portraits) do
+            chain=portraitLayer(m,nil,comp,chain,offset)
+        end
         local function source(n) return n:GetConnectedOutput():GetTool().Name end
         local function gate(id,fg,a,b)
             local m=check(comp:FindTool(id.."Gate"),"missing_gate")
@@ -187,7 +196,7 @@ local function captions(timeline)
                     check(same(n:GetInput("End",p[1]+offset),p[2]),"reveal")
                 end
                 local expected=v.fill
-                if q.revised and style.revision.cue==row.cue and v.highlight==1 then
+                if q.revised and style.revision and style.revision.cue==row.cue and v.highlight==1 then
                     expected=style.revision.fill
                     if change and verifyColor(n,at,v.fill) then color(n,expected) end
                 end
@@ -211,6 +220,10 @@ local function captions(timeline)
         for _,m in ipairs(q.moves or {}) do
             if m.segment==i-1 then table.insert(moves,m) end
         end
-        if #rows>0 or #moves>0 then segment(i,rows,moves) else check(clips[i]:GetFusionCompCount()==0,"foreign_layer") end
+        local portraits={}
+        for _,m in ipairs(q.portraits or {}) do
+            if m.segment==i-1 then table.insert(portraits,m) end
+        end
+        if #rows>0 or #moves>0 or #portraits>0 then segment(i,rows,moves,portraits) else check(clips[i]:GetFusionCompCount()==0,"foreign_layer") end
     end
 end

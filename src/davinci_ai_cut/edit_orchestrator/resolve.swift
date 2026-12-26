@@ -36,6 +36,25 @@ else { stop("invalid task") }
 let project = args[2]
 let apps = NSRunningApplication.runningApplications(
   withBundleIdentifier: "com.blackmagic-design.DaVinciResolve")
+if args[1] == "launch" {
+  guard apps.isEmpty, AXIsProcessTrusted(),
+    let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+    session["CGSSessionScreenIsLocked"] as? Bool != true,
+    session["kCGSSessionOnConsoleKey"] as? Bool != false,
+    let path = NSWorkspace.shared.urlForApplication(
+      withBundleIdentifier: "com.blackmagic-design.DaVinciResolve"),
+    path.path == "/Applications/DaVinci Resolve/DaVinci Resolve.app"
+  else { stop("cannot safely launch Resolve") }
+  let config = NSWorkspace.OpenConfiguration()
+  config.createsNewApplicationInstance = false
+  NSWorkspace.shared.openApplication(at: path, configuration: config) { started, err in
+    guard err == nil, started?.bundleURL == path else { stop("launch not confirmed") }
+    print("launched")
+    exit(0)
+  }
+  RunLoop.main.run(until: Date().addingTimeInterval(50))
+  stop("launch timeout")
+}
 guard apps.count == 1, apps[0].isFinishedLaunching else { stop("waiting for Resolve") }
 let app = apps[0]
 let ax = AXUIElementCreateApplication(app.processIdentifier)
@@ -139,6 +158,30 @@ if !app.isActive {
   usleep(600000)
 }
 checkedSession()
+if args[1] == "recover" {
+  let report = unique(windows(), "ambiguous crash state")
+  let controls = children(report)
+  guard app.bundleURL?.path == "/Applications/DaVinci Resolve/DaVinci Resolve.app",
+    title(report) == "DaVinci Resolve问题报告",
+    controls.contains(where: { content($0) == "DaVinci Resolve意外退出" }),
+    controls.contains(where: { role($0) == "AXButton" && title($0) == "发送" })
+  else { stop("crash report not confirmed") }
+  let dismiss = unique(
+    controls.filter { role($0) == "AXButton" && title($0) == "忽略" }, "missing ignore button")
+  press(dismiss)
+  for _ in 0..<45 {
+    usleep(200000)
+    if app.isTerminated
+      || NSRunningApplication.runningApplications(
+        withBundleIdentifier: "com.blackmagic-design.DaVinciResolve"
+      ).isEmpty
+    {
+      print("dismissed")
+      exit(0)
+    }
+  }
+  stop("waiting for crash dialog to close")
+}
 if args[1] == "next" {
   let data = FileHandle.standardInput.readDataToEndOfFile()
   guard let verified = try JSONSerialization.jsonObject(with: data) as? [String: String],
@@ -272,6 +315,12 @@ if args[1] == "call" {
       "smart_reframe/native.lua")
     program = program.replacingOccurrences(
       of: "--@moves", with: try String(contentsOf: file, encoding: .utf8))
+  }
+  if q["portraits"] != nil {
+    let file = src.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(
+      "portrait_enhance/native.lua")
+    program = program.replacingOccurrences(
+      of: "--@portraits", with: try String(contentsOf: file, encoding: .utf8))
   }
   if q["colors"] != nil {
     let file = src.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(

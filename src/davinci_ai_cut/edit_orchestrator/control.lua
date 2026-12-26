@@ -151,6 +151,7 @@ local function render(p,t)
     check(status=="Complete" or status=="Ready" or status=="Rendering","render_failed")
 end
 --@moves
+--@portraits
 --@captions
 --@colors
 local function run()
@@ -227,8 +228,9 @@ local function run()
     end
     local item=snapshot(t)
     stamp(t,q.step=="duplicate" or q.step=="materialize")
-    if q.colors then colors(t) else grade(item) end
+    if not q.colors then grade(item) end
     if q.captions then captions(t) end
+    if q.colors then colors(t) end
     if q.step=="duplicate" or q.step=="materialize" or q.step=="apply" or q.step=="bypass" or q.step=="confirmImport" then
         check(pm:SaveProject(),"save")
     elseif q.filename and (q.step=="before" or q.step=="after" or q.step=="restored") then
