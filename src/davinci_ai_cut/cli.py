@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from davinci_ai_cut import __version__
 from davinci_ai_cut.common.command import CommandParser, dispatch
 from davinci_ai_cut.cover_extract import __main__ as cover
+from davinci_ai_cut.edit_orchestrator import __main__ as orchestrator
 from davinci_ai_cut.fcpxml_builder import __main__ as fcpxml
 from davinci_ai_cut.reference_analyze import __main__ as reference
 from davinci_ai_cut.silence_report import __main__ as silence_report_cli
@@ -18,7 +19,7 @@ from davinci_ai_cut.video_transcribe import __main__ as video_transcribe_cli
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """构建八个模块共用的命令行入口。"""
+    """构建各模块共用的命令行入口。"""
     parser = CommandParser(
         prog="davinci-ai-cut",
         description="以用户文案为准的口播粗剪命令行工具（面向 DaVinci Resolve 免费版）。",
@@ -59,6 +60,7 @@ def build_parser() -> argparse.ArgumentParser:
     silence_parser.set_defaults(handler=silence_report_cli.run_silence_report_command)
 
     for name, module, help_text in (
+        ("v2", orchestrator, "V2 本机安全控制任务（16-A）。"),
         ("fcpxml-builder", fcpxml, "从安全停顿报告生成原片粗剪时间线、映射及可选 SRT。"),
         ("subtitle-align", subtitle, "以原文和转录时间证据生成剪后字幕与差异报告。"),
         ("cover-extract", cover, "按清晰度和相邻帧稳定性筛选原尺寸 PNG。"),

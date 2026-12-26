@@ -1,0 +1,229 @@
+// Only the active Free application and the named task window can receive events.
+import AppKit
+import ApplicationServices
+
+func stop(_ reason: String) -> Never {
+  FileHandle.standardError.write(Data((reason + "\n").utf8))
+  exit(2)
+}
+func value(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
+  var result: CFTypeRef?
+  guard AXUIElementCopyAttributeValue(element, key as CFString, &result) == .success else {
+    return nil
+  }
+  return result
+}
+func children(_ e: AXUIElement) -> [AXUIElement] { value(e, "AXChildren") as? [AXUIElement] ?? [] }
+func title(_ e: AXUIElement) -> String { value(e, "AXTitle") as? String ?? "" }
+func role(_ e: AXUIElement) -> String { value(e, "AXRole") as? String ?? "" }
+func content(_ e: AXUIElement) -> String { value(e, "AXValue") as? String ?? "" }
+func unique(_ items: [AXUIElement], _ problem: String) -> AXUIElement {
+  guard items.count == 1 else { stop(problem) }
+  return items[0]
+}
+func checkedSession() {
+  guard AXIsProcessTrusted(),
+    let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+    session["CGSSessionScreenIsLocked"] as? Bool != true,
+    session["kCGSSessionOnConsoleKey"] as? Bool != false,
+    app.isActive, !app.isHidden, !app.isTerminated
+  else { stop("Resolve not active or locked") }
+}
+let args = CommandLine.arguments
+guard args.count == 3,
+  args[2].range(of: "^DAC_[0-9a-f]{32}(_restore)?$", options: .regularExpression) != nil
+else { stop("invalid task") }
+let project = args[2]
+let apps = NSRunningApplication.runningApplications(
+  withBundleIdentifier: "com.blackmagic-design.DaVinciResolve")
+guard apps.count == 1, apps[0].isFinishedLaunching else { stop("waiting for Resolve") }
+let app = apps[0]
+let ax = AXUIElementCreateApplication(app.processIdentifier)
+func windows() -> [AXUIElement] {
+  var result = value(ax, "AXWindows") as? [AXUIElement] ?? []
+  if let main = value(ax, "AXMainWindow"), !result.contains(where: { CFEqual($0, main) }),
+    title(main as! AXUIElement).hasPrefix("DaVinci Resolve by Blackmagic Design")
+  {
+    result.append(main as! AXUIElement)
+  }
+  return result
+}
+func press(_ item: AXUIElement) {
+  checkedSession()
+  guard value(item, "AXEnabled") as? Bool != false,
+    AXUIElementPerformAction(item, kAXPressAction as CFString) == .success
+  else { stop("action unavailable") }
+}
+func menu(_ path: [String]) {
+  guard let bar = value(ax, "AXMenuBar") else { stop("menu unavailable") }
+  var item = bar as! AXUIElement
+  for part in path {
+    item = unique(
+      children(item).flatMap { role($0) == "AXMenu" ? children($0) : [$0] }.filter {
+        title($0) == part
+      }, "missing \(part)")
+  }
+  press(item)
+}
+func target() -> AXUIElement {
+  checkedSession()
+  let main = unique(
+    windows().filter { title($0).hasPrefix("DaVinci Resolve by Blackmagic Design") },
+    "no editor window")
+  let controls = children(main)
+  guard controls.contains(where: { role($0) == "AXButton" && title($0) == project }),
+    value(main, "AXMinimized") as? Bool == false
+  else { stop("other project or minimized") }
+  return main
+}
+func newProject() {
+  let manager = unique(windows(), "not in project manager")
+  guard title(manager) == "项目管理器",
+    children(manager).contains(where: { title($0) == "本地" && value($0, "AXValue") as? Int == 1 })
+  else { stop("local manager required") }
+  let buttons = children(manager).flatMap { children($0) }.filter {
+    role($0) == "AXButton" && title($0) == "新建项目"
+  }
+  press(unique(buttons, "new button missing"))
+  usleep(500000)
+  let dialog = unique(windows().filter { title($0) == "新建项目" }, "new dialog missing")
+  let field = unique(
+    children(dialog).filter { role($0) == "AXTextField" && content($0).hasPrefix("新建项目") },
+    "name missing")
+  checkedSession()
+  guard
+    AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, project as CFString)
+      == .success,
+    content(field) == project
+  else { stop("name mismatch") }
+  let create = unique(
+    children(dialog).filter { title($0) == "创建" && role($0) == "AXButton" }, "create missing")
+  press(create)
+  for _ in 0..<80 {
+    usleep(250000)
+    if windows().contains(where: { children($0).contains(where: { title($0) == project }) }) {
+      _ = target()
+      print("created")
+      return
+    }
+  }
+  stop("creation not confirmed")
+}
+
+if !app.isActive {
+  guard let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+    session["CGSSessionScreenIsLocked"] as? Bool != true,
+    session["kCGSSessionOnConsoleKey"] as? Bool != false,
+    !app.isHidden && AXIsProcessTrusted()
+  else { stop("locked or unavailable") }
+  let focus = Process()
+  focus.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+  focus.arguments = ["-b", "com.blackmagic-design.DaVinciResolve"]
+  try focus.run()
+  focus.waitUntilExit()
+  usleep(600000)
+}
+checkedSession()
+if args[1] == "create" {
+  newProject()
+  exit(0)
+}
+let main = target()
+if args[1] == "probe" {
+  print("confirmed")
+  exit(0)
+}
+func luaString(_ raw: String) -> String {
+  // A Lua 5.1 decimal escape always consumes three digits. No unquoted data.
+  return "\""
+    + raw.utf8.map { byte in
+      if (32...126).contains(byte) && byte != 34 && byte != 92 {
+        return String(UnicodeScalar(byte))
+      }
+      return String(format: "\\%03d", Int(byte))
+    }.joined() + "\""
+}
+func literal(_ object: Any) -> String {
+  if let s = object as? String { return luaString(s) }
+  if let n = object as? NSNumber {
+    if CFGetTypeID(n) == CFBooleanGetTypeID() { return n.boolValue ? "true" : "false" }
+    return n.stringValue
+  }
+  if let list = object as? [Any] { return "{" + list.map(literal).joined(separator: ",") + "}" }
+  if let dict = object as? [String: Any] {
+    return "{"
+      + dict.keys.sorted().map { "[" + luaString($0) + "]=" + literal(dict[$0]!) }.joined(
+        separator: ",") + "}"
+  }
+  stop("invalid input")
+}
+func send(_ script: String, _ token: String) -> String {
+  _ = target()
+  guard windows().count == 2 else { stop("unexpected dialog") }
+  let console = unique(
+    windows().filter {
+      title($0).isEmpty && children($0).filter { role($0) == "AXTextArea" }.count == 2
+    }, "console required")
+  let fields = children(console).filter { role($0) == "AXTextArea" }
+  guard content(fields[0]).isEmpty else { stop("console occupied") }
+  let old = content(fields[1])
+  guard !old.contains(token) else { stop("stale nonce") }
+  _ = AXUIElementPerformAction(console, kAXRaiseAction as CFString)
+  usleep(120000)
+  _ = AXUIElementSetAttributeValue(fields[0], kAXFocusedAttribute as CFString, kCFBooleanTrue)
+  guard value(fields[0], "AXFocused") as? Bool == true,
+    AXUIElementSetAttributeValue(fields[0], kAXValueAttribute as CFString, script as CFString)
+      == .success,
+    content(fields[0]) == script
+  else { stop("command mismatch") }
+  _ = target()
+  guard windows().count == 2, value(fields[0], "AXFocused") as? Bool == true,
+    content(fields[0]) == script
+  else { stop("lost focus") }
+  for down in [true, false] {
+    guard let key = CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: down) else {
+      stop("return unavailable")
+    }
+    key.postToPid(app.processIdentifier)
+    usleep(40000)
+  }
+  for _ in 0..<240 {
+    usleep(100000)
+    checkedSession()
+    let output = content(fields[1])
+    if let range = output.range(of: token), let end = output[range.upperBound...].range(of: "/END")
+    {
+      return String(output[range.lowerBound..<end.upperBound])
+    }
+  }
+  stop("receipt timeout")
+}
+if args[1] == "call" {
+  let bytes = FileHandle.standardInput.readDataToEndOfFile()
+  guard let q = try JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+    let request = q["request"] as? String,
+    request.range(of: "^[a-f0-9]{32}$", options: .regularExpression) != nil,
+    q["project"] as? String == project
+  else { stop("invalid request") }
+  let bootstrap = q["step"] as? String == "bind" || q["step"] as? String == "prepare"
+  guard bootstrap || !children(main).contains(where: { ["经过编辑", "Edited"].contains(content($0)) })
+  else {
+    stop("unsaved changes in task project")
+  }
+  if windows().count == 1 {
+    menu(["工作区", "控制台"])
+    usleep(650000)
+  }
+  let nonce = UUID().uuidString
+  let challenge = "local id=\"" + nonce + "\" print(\"DAC\"..id..\"/END\")"
+  _ = send(challenge, "DAC" + nonce)
+  let src = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent(
+    "control.lua")
+  let body = try String(contentsOf: src, encoding: .utf8).split(separator: "\n").filter {
+    !$0.hasPrefix("--")
+  }.joined(separator: " ")
+  let line = "do local q=" + literal(q) + " " + body + " end"
+  print(send(line, "DAC2/" + request + "/"))
+  exit(0)
+}
+stop("unknown action")

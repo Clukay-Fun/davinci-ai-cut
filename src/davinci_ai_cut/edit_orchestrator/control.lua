@@ -1,0 +1,233 @@
+-- Internal Resolve Free Lua. q is a literal table supplied by the local controller.
+-- One operation per invocation. Never close or load the project from this script.
+local out = {run=q.run, revision=q.revision, plan=q.plan, request=q.request, step=q.step, operation=q.operation}
+local function check(ok, code)
+    if not ok then error(code, 0) end
+    return ok
+end
+local function named(list, name)
+    for _, item in ipairs(list) do if item==name then return true end end
+    return false
+end
+local function same(x,y)
+    return x and y and math.abs(tonumber(x)-tonumber(y))<0.0001
+end
+local function identity(x)
+    local id = x:GetUniqueId()
+    check(type(id)=="string" and #id>0, "missing_id")
+    return id
+end
+local function snapshot(t)
+    local origin = t:GetStartFrame()
+    local stop = t:GetEndFrame()
+    check(same(t:GetSetting("timelineFrameRate"),q.rate), "timeline_rate")
+    check(tonumber(t:GetSetting("timelineResolutionWidth"))==q.width and tonumber(t:GetSetting("timelineResolutionHeight"))==q.height, "dimensions")
+    check(stop-origin == q.spans[#q.spans][2], "duration")
+    local objects = {}
+    local target
+    for _, kind in ipairs({"video","audio"}) do
+        check(t:GetTrackCount(kind)==1 and t:GetIsTrackEnabled(kind,1), "tracks")
+        local items = t:GetItemListInTrack(kind,1)
+        check(#items==#q.spans, "clip_count")
+        for i, item in ipairs(items) do
+            local s = q.spans[i]
+            check(item:GetStart()==origin+s[1] and item:GetEnd()==origin+s[2] and item:GetLeftOffset()==s[3], "cut_or_source_offset")
+            local media = item:GetMediaPoolItem()
+            check(media and media:GetClipProperty("File Path")==q.video and item:GetClipEnabled(), "media_or_clip_disabled")
+            table.insert(objects, identity(item))
+            table.insert(objects, identity(media))
+            if kind=="video" and i==q.index then target=item end
+        end
+    end
+    local ids=table.concat(objects,",")
+    out.timeline=identity(t)
+    out.objects=ids
+    out.origin=origin
+    out.frames=stop-origin
+    out.target=identity(target)
+    if q.timeline then
+        check(q.timeline==out.timeline and q.objects==ids and q.origin==origin, "stale_objects")
+    end
+    return target
+end
+local function stamp(t,create)
+    local marker=t:GetMarkerByCustomData(q.stamp)
+    if not marker and create then
+        check(t:AddMarker(0,"Blue","AI Cut","Task identity",1,q.stamp),"add_stamp")
+        marker=t:GetMarkerByCustomData(q.stamp)
+    end
+    check(marker and marker.name=="AI Cut", "missing_stamp")
+end
+local function prepare(pm,p)
+    local pool=p:GetMediaPool()
+    local root=pool:GetRootFolder()
+    check(p:GetTimelineCount()<=1 and #root:GetSubFolderList()==0,"unexpected_content")
+    if p:GetTimelineCount()==0 then
+        local media=root:GetClipList()
+        check(#media==0 or (#media==1 and media[1]:GetClipProperty("File Path")==q.video),"nonempty_pool")
+        if #media==0 then
+            p:SetSetting("timelineFrameRate",q.rate)
+            p:SetSetting("timelineResolutionWidth",tostring(q.width))
+            p:SetSetting("timelineResolutionHeight",tostring(q.height))
+            check(same(p:GetSetting("timelineFrameRate"),q.rate),"project_rate")
+            local imported=pool:ImportMedia({q.video})
+            check(imported and #imported==1 and imported[1]:GetClipProperty("File Path")==q.video,"import_media")
+        end
+        out.partial="media"
+        local t=pool:ImportTimelineFromFile(q.xml,{timelineName=q.base,importSourceClips=false,sourceClipsFolders={root},setProjectSettings=false})
+        check(t and p:SetCurrentTimeline(t),"import_timeline")
+    end
+    local t=p:GetCurrentTimeline()
+    check(t and t:GetName()==q.base,"base_timeline")
+    snapshot(t)
+    stamp(t,true)
+    check(pm:SaveProject(),"save_baseline")
+end
+local function grade(item)
+    local graph=item:GetNodeGraph()
+    check(graph and graph:GetNumNodes()==1 and item:GetFusionCompCount()==0, "unexpected_graph")
+    local function read()
+        local c=item:GetCDL(1)
+        check(c and c.Saturation and c.Slope and c.Offset and c.Power,"missing_cdl")
+        out.saturation=tonumber(c.Saturation)
+        out.enabled=graph:GetNodeEnabled(1)
+        out.label=graph:GetNodeLabel(1) or ""
+        out.balance=table.concat({c.Slope,c.Offset,c.Power},"|")
+        return c
+    end
+    local c=read()
+    if q.balance then check(q.balance==out.balance,"balance_changed") end
+    if q.step=="apply" then
+        check(out.enabled and (out.label==q.label or out.label==q.initialLabel), "foreign_node")
+        if out.label~=q.label then
+            check(same(out.saturation,1),"unexpected_grade")
+            check(graph:SetNodeLabel(1,q.label),"set_label")
+            out.partial="label"
+        end
+        if not same(out.saturation,q.saturation) then
+            check(same(out.saturation,1),"unexpected_saturation")
+            check(item:SetCDL({NodeIndex=1,Slope=c.Slope,Offset=c.Offset,Power=c.Power,Saturation=q.saturation}),"set_cdl")
+            out.partial="cdl"
+        end
+    end
+    if q.step=="bypass" then
+        check(out.label==q.label and same(out.saturation,q.saturation),"wrong_restored_grade")
+        if out.enabled then check(graph:SetNodeEnabled(1,false),"bypass") end
+    end
+    graph=item:GetNodeGraph()
+    read()
+    if q.balance then check(q.balance==out.balance,"balance_changed") end
+    if q.graded then
+        check(out.label==q.label and same(out.saturation,q.saturation) and out.enabled==q.enabled,"grade_readback")
+    else
+        check(same(out.saturation,1) and out.enabled==true, "non_neutral_baseline")
+    end
+end
+local function render(p,t)
+    local job
+    for _,r in ipairs(p:GetRenderJobList()) do
+        if r.OutputFilename==q.filename..".mp4" then
+            check(not job and r.TargetDir==q.directory and r.TimelineName==t:GetName(),"render_conflict")
+            job=r.JobId
+        end
+    end
+    if q.job then check(q.job==job,"job_missing") end
+    if not job then
+        check(not q.exists and not p:IsRenderingInProgress(),"render_not_safe")
+        check(p:SetCurrentRenderMode(1) and p:SetCurrentRenderFormatAndCodec("mp4","H264"),"render_format")
+        check(p:SetRenderSettings({SelectAllFrames=true,TargetDir=q.directory,CustomName=q.filename,ExportVideo=true,ExportAudio=true,FormatWidth=q.width,FormatHeight=q.height,VideoQuality=12000,AudioCodec="aac",AudioSampleRate=48000,AudioBitDepth=16}),"render_settings")
+        job=check(p:AddRenderJob(),"add_job")
+        out.partial="added"
+    end
+    out.job=job
+    local status=p:GetRenderJobStatus(job).JobStatus
+    if status=="Ready" then
+        check(not q.exists and not p:IsRenderingInProgress(),"ready_conflict")
+        check(p:StartRendering({job},false),"start_job")
+        out.partial="started"
+        status=p:GetRenderJobStatus(job).JobStatus
+    end
+    out.render=status
+    check(status=="Complete" or status=="Ready" or status=="Rendering","render_failed")
+end
+local function run()
+    local pm=resolve:GetProjectManager()
+    local p=pm:GetCurrentProject()
+    check(p and p:GetName()==q.project,"wrong_project")
+    if p:IsRenderingInProgress()~=false then
+        if q.job and q.uid==identity(p) then
+            local status=p:GetRenderJobStatus(q.job)
+            if status and status.JobStatus=="Rendering" then
+                out.job=q.job
+                error("poll_active_job",0)
+            end
+        end
+        error("busy",0)
+    end
+    local lib=pm:GetCurrentProjectLibrary()
+    check(lib and lib.ProjectLibraryType=="Local","local_only")
+    out.project=identity(p)
+    out.library=lib.ProjectLibraryName
+    out.folder=pm:GetCurrentFolder()
+    if q.uid then check(out.project==q.uid and out.library==q.library and out.folder==q.folder,"wrong_identity") end
+    if q.step=="bind" then
+        local root=p:GetMediaPool():GetRootFolder()
+        check(p:GetTimelineCount()==0 and #root:GetClipList()==0 and #root:GetSubFolderList()==0 and #p:GetRenderJobList()==0, "not_empty")
+        return
+    end
+    if q.step=="rebind" then
+        check(out.project~=q.old and out.library==q.library and out.folder==q.folder,"restore_identity")
+    else
+        check(q.uid,"unbound")
+    end
+    if q.step=="prepare" then prepare(pm,p) end
+    local t=p:GetCurrentTimeline()
+    check(t,"missing_timeline")
+    if q.step=="duplicate" and p:GetTimelineCount()==1 then
+        check(t:GetName()==q.base and identity(t)==q.parent, "parent")
+        stamp(t,false)
+        local item=snapshot(t)
+        check(out.objects==q.parentObjects and out.origin==q.parentOrigin,"parent_changed")
+        grade(item)
+        local clone=check(t:DuplicateTimeline(q.copy),"duplicate")
+        check(p:SetCurrentTimeline(clone),"select_duplicate")
+        t=p:GetCurrentTimeline()
+    end
+    check(p:GetTimelineCount()==q.count and t:GetName()==q.active,"wrong_timeline")
+    if q.count==2 then
+        check(p:GetTimelineByIndex(1):GetName()==q.base and identity(p:GetTimelineByIndex(1))~=identity(t),"not_isolated")
+    end
+    local item=snapshot(t)
+    stamp(t,q.step=="duplicate")
+    grade(item)
+    if q.step=="duplicate" or q.step=="apply" or q.step=="bypass" then
+        check(pm:SaveProject(),"save")
+    elseif q.filename and (q.step=="before" or q.step=="after" or q.step=="restored") then
+        render(p,t)
+    elseif q.step=="backup" or q.step=="checkpoint" then
+        if not q.reuse then
+            check(pm:SaveProject() and pm:ExportProject(q.project,q.drp,false),"backup")
+        end
+        out.exported=true
+    elseif q.step=="restore" then
+        local exists=named(pm:GetProjectListInCurrentFolder(),q.restore)
+        if not exists then
+            check(pm:ImportProject(q.drp,q.restore),"restore_failed")
+        else
+            check(q.reconcile,"restore_conflict")
+        end
+        check(named(pm:GetProjectListInCurrentFolder(),q.restore),"restore_missing")
+        out.imported=q.restore
+    else
+        check(q.step=="prepare" or q.step=="rebind","invalid_step")
+    end
+end
+local ok,err=pcall(run)
+out.status=ok and "ok" or "error"
+if not ok then out.error=tostring(err) end
+local lines={}
+for key,value in pairs(out) do
+    local hex=string.gsub(tostring(value),".",function(c) return string.format("%02x",string.byte(c)) end)
+    table.insert(lines,key.."="..hex)
+end
+print("DAC2".."/"..q.request.."/"..table.concat(lines,";").."/END")
