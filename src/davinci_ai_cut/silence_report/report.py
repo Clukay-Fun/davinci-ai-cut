@@ -441,6 +441,16 @@ def analyze_pcm_samples(
         warnings.append(
             "检测到疑似换气/宽带气声候选，已按局部证据规则保留全部气声证据段及缓冲余量。"
         )
+    if split_exclusions["clamped_by_video_bounds"]:
+        warnings.append(
+            f"已将 {len(split_exclusions['clamped_by_video_bounds'])} 段超出有效视频范围"
+            "的建议裁切按精确 Fraction 向内裁剪至整数采样边界。"
+        )
+    if split_exclusions["excluded_by_video_bounds"]:
+        warnings.append(
+            f"已移除 {len(split_exclusions['excluded_by_video_bounds'])} 段完全位于"
+            "有效视频范围之外的建议裁切。"
+        )
 
     usable = not thr.is_digital_silence and not thr.low_snr_detected
     status: SilenceUsabilityStatus = (

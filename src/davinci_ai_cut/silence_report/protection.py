@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import array
+import math
 from fractions import Fraction
 from typing import Any
 
@@ -22,7 +23,7 @@ from davinci_ai_cut.silence_report.acoustics import (
     find_sub_threshold_breath_spans,
     refine_silence_span,
 )
-from davinci_ai_cut.silence_report.models import SilenceReportConfig
+from davinci_ai_cut.silence_report.models import SilenceReportConfig, SilenceReportUnusableError
 from davinci_ai_cut.video_transcribe import ms_to_fraction, sample_index_to_fraction
 
 # 避免直接导入 video_transcribe 私有函数；仅使用公开导出
@@ -1049,20 +1050,98 @@ def generate_safe_cut_ranges(
                     }
                 )
 
+    excl_by_video_bounds: list[dict[str, Any]] = []
+    clamped_by_video_bounds: list[dict[str, Any]] = []
+    if video_offset is not None and video_duration is not None:
+        # 方案 B：使用精确有理数向内计算有效视频范围对应的整数采样闭开边界
+        lower_sample = max(0, math.ceil(-video_offset * sample_rate))
+        upper_sample = min(total_samples, math.floor((video_duration - video_offset) * sample_rate))
+        bounded_cuts: list[dict[str, Any]] = []
+        for item in cuts:
+            orig_s = item["start_sample"]
+            orig_e = item["end_sample"]
+            new_s = max(orig_s, lower_sample)
+            new_e = min(orig_e, upper_sample)
+            if new_e <= new_s:
+                excl_by_video_bounds.append(
+                    {
+                        "candidate_id": item.get("source_candidate_id"),
+                        "original_start_sample": orig_s,
+                        "original_end_sample": orig_e,
+                        **format_sample_span(orig_s, orig_e, sample_rate, video_offset),
+                        "video_lower_sample": lower_sample,
+                        "video_upper_sample": upper_sample,
+                        "reason": "映射后的裁切区间完全位于有效视频时间范围之外，已移除。",
+                    }
+                )
+                continue
+            if new_s != orig_s or new_e != orig_e:
+                new_dur_f = sample_index_to_fraction(new_e - new_s, sample_rate)
+                clamped_by_video_bounds.append(
+                    {
+                        "candidate_id": item.get("source_candidate_id"),
+                        "original_start_sample": orig_s,
+                        "original_end_sample": orig_e,
+                        "clamped_start_sample": new_s,
+                        "clamped_end_sample": new_e,
+                        "trimmed_head_samples": new_s - orig_s,
+                        "trimmed_tail_samples": orig_e - new_e,
+                        "video_lower_sample": lower_sample,
+                        "video_upper_sample": upper_sample,
+                    }
+                )
+                # 裁剪后仅重新校验 min_cut_ms，严禁重新应用 min_pause_ms
+                if new_dur_f < min_cut_frac:
+                    excl_by_min_cut.append(
+                        {
+                            "candidate_id": item.get("source_candidate_id"),
+                            "stage": "after_video_bounds_clamp",
+                            "original_start_sample": orig_s,
+                            "original_end_sample": orig_e,
+                            **format_sample_span(new_s, new_e, sample_rate, video_offset),
+                            "reason": (
+                                f"按有效视频范围向内裁剪后剩余 {float(new_dur_f) * 1000:.2f}ms "
+                                f"< min_cut_ms={cfg.min_cut_ms}ms。"
+                            ),
+                        }
+                    )
+                    continue
+                updated = {
+                    **item,
+                    "video_bounds_clamped": True,
+                    "original_start_sample": orig_s,
+                    "original_end_sample": orig_e,
+                    **format_sample_span(new_s, new_e, sample_rate, video_offset),
+                }
+                bounded_cuts.append(updated)
+            else:
+                bounded_cuts.append(item)
+        for new_idx, item in enumerate(bounded_cuts):
+            item["cut_id"] = new_idx
+        cuts = bounded_cuts
+
+    # 生产安全检查使用显式异常，避免 python -O 移除 assert
     cut_spans = [(c["start_sample"], c["end_sample"]) for c in cuts]
     previous_end: int | None = None
-    for start, end in cut_spans:
-        if previous_end is not None and start < previous_end:
-            raise AssertionError("建议裁切区间必须有序且互不重叠。")
-        previous_end = end
     for s, e in cut_spans:
-        assert 0 <= s < e <= total_samples, f"裁切区间越界：[{s}, {e}) / {total_samples}"
+        if previous_end is not None and s < previous_end:
+            raise SilenceReportUnusableError("建议裁切区间必须有序且互不重叠。")
+        previous_end = e
+        if not (0 <= s < e <= total_samples):
+            raise SilenceReportUnusableError(f"裁切区间越界：[{s}, {e}) / {total_samples}")
         if video_offset is not None and video_duration is not None:
-            assert sample_index_to_fraction(s, sample_rate) + video_offset >= 0
-            assert sample_index_to_fraction(e, sample_rate) + video_offset <= video_duration
-    assert total_overlap_samples(cut_spans, prot_spans) == 0, "建议裁切与保护区间存在重叠。"
-    assert total_overlap_samples(cut_spans, unc_spans) == 0, "建议裁切与不确定区间存在重叠。"
-    assert total_overlap_samples(cut_spans, all_guarded_breath) == 0, "建议裁切与气声缓冲存在重叠。"
+            vs = sample_index_to_fraction(s, sample_rate) + video_offset
+            ve = sample_index_to_fraction(e, sample_rate) + video_offset
+            if vs < 0 or ve > video_duration:
+                raise SilenceReportUnusableError(
+                    f"裁切区间映射后超出有效视频范围：[{vs}, {ve}] / [0, {video_duration}]"
+                )
+    if total_overlap_samples(cut_spans, prot_spans) != 0:
+        raise SilenceReportUnusableError("建议裁切与保护区间存在重叠。")
+    if total_overlap_samples(cut_spans, unc_spans) != 0:
+        raise SilenceReportUnusableError("建议裁切与不确定区间存在重叠。")
+    if total_overlap_samples(cut_spans, all_guarded_breath) != 0:
+        raise SilenceReportUnusableError("建议裁切与气声缓冲存在重叠。")
 
     return (
         cuts,
@@ -1070,6 +1149,8 @@ def generate_safe_cut_ranges(
             "excluded_by_protection": excl_by_prot,
             "excluded_after_protection_split": excl_after_split,
             "excluded_by_uncertain": excl_by_unc,
+            "excluded_by_video_bounds": excl_by_video_bounds,
+            "clamped_by_video_bounds": clamped_by_video_bounds,
             "excluded_by_min_cut": excl_by_min_cut,
             "suspended_breath_candidates": suspended_breath,
         },

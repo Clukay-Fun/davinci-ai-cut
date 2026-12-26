@@ -611,6 +611,105 @@ def test_cli_entrypoints_exit_codes_atomic_write_and_overwrite_guards(tmp_path: 
             require_usable_silence_report(bad_payload)
 
 
+def test_video_bounds_clamp_cases() -> None:
+    """
+    验证方案 B 精确视频边界向内裁剪：
+      - 正音频偏移尾部轻微超出；
+      - 负音频偏移头部超出；
+      - 视频边界不对齐整数音频采样点（ceil/floor 向内）；
+      - 裁剪后低于 min_cut_ms（及 >= min_cut_ms 且 < min_pause_ms 时不重判 min_pause_ms）；
+      - 完全位于视频范围之外的区间；
+      - 无需裁剪的正常区间。
+    """
+    from davinci_ai_cut.silence_report.protection import generate_safe_cut_ranges
+
+    sr = 16_000
+    cfg = SilenceReportConfig(min_pause_ms=300, min_cut_ms=80, keep_head_ms=0, keep_tail_ms=0)
+
+    def _run_case(
+        total: int,
+        cuts_raw: list[tuple[int, int]],
+        voff: Fraction,
+        vdur: Fraction,
+        *,
+        edge_keep_ms: int = 0,
+    ) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+        c_cfg = SilenceReportConfig(
+            min_pause_ms=300,
+            min_cut_ms=80,
+            keep_head_ms=0,
+            keep_tail_ms=0,
+            edge_keep_ms=edge_keep_ms,
+        )
+        cands = [
+            {
+                "candidate_id": i,
+                "kind": "silence",
+                "confidence": "high",
+                "is_head": False,
+                "is_tail": False,
+                "contains_suspected_breath": False,
+                "contains_silent_like": True,
+                "start_sample": s,
+                "end_sample": e,
+                "duration": f"{e - s}/{sr}",
+            }
+            for i, (s, e) in enumerate(cuts_raw)
+        ]
+        out, excl, _gb = generate_safe_cut_ranges(
+            cands,
+            acoustic_regions=[],
+            features=[],
+            thr=estimate_acoustic_thresholds([], c_cfg),
+            speech_protection_ranges=[],
+            uncertain_ranges=[],
+            token_samples=[],
+            sample_rate=sr,
+            total_samples=total,
+            video_offset=voff,
+            video_duration=vdur,
+            cfg=c_cfg,
+        )
+        return out, excl
+
+    # 1. 正音频偏移 + 尾部轻微超出 + 非整数采样边界（floor 向内）
+    # offset=1091/48000s, vdur=1.0s => upper = floor((1 - 1091/48000)*16000) = 15636
+    out1, ex1 = _run_case(16_000, [(10_000, 16_000)], Fraction(1091, 48_000), Fraction(1, 1))
+    assert len(out1) == 1
+    assert (out1[0]["start_sample"], out1[0]["end_sample"]) == (10_000, 15_636)
+    assert Fraction(out1[0]["video_end_time"]) <= Fraction(1, 1)
+    assert out1[0]["video_bounds_clamped"] is True
+    assert len(ex1["clamped_by_video_bounds"]) == 1
+
+    # 2. 负音频偏移 + 头部超出 + 非整数采样边界（ceil 向内）
+    # offset=-1001/48000s => -offset*16000 = 1001/3 => lower = ceil(333.666) = 334
+    out2, ex2 = _run_case(16_000, [(0, 6_000)], Fraction(-1001, 48_000), Fraction(1, 1))
+    assert len(out2) == 1
+    assert (out2[0]["start_sample"], out2[0]["end_sample"]) == (334, 6_000)
+    assert Fraction(out2[0]["video_start_time"]) >= 0
+    assert out2[0]["start_sample"] >= 0 and out2[0]["end_sample"] <= 6_000
+    assert len(ex2["clamped_by_video_bounds"]) == 1
+
+    # 3. 裁剪后剩余 50ms < min_cut_ms(80ms) -> 移除；剩余 120ms (<300ms 但 >=80ms) -> 保留
+    out3, ex3 = _run_case(16_000, [(10_000, 16_000)], Fraction(0, 1), Fraction(10_800, 16_000))
+    assert out3 == []
+    assert any(x.get("stage") == "after_video_bounds_clamp" for x in ex3["excluded_by_min_cut"])
+    out3b, _ = _run_case(16_000, [(10_000, 16_000)], Fraction(0, 1), Fraction(11_920, 16_000))
+    assert len(out3b) == 1 and out3b[0]["end_sample"] - out3b[0]["start_sample"] == 1_920
+
+    # 4. 完全位于视频范围之外的区间 -> 移除
+    out4, ex4 = _run_case(16_000, [(10_000, 16_000)], Fraction(0, 1), Fraction(1, 2))
+    assert out4 == []
+    assert len(ex4["excluded_by_video_bounds"]) == 1
+
+    # 5. 无需裁剪的正常区间 -> 原样保留，无诊断记录
+    out5, ex5 = _run_case(16_000, [(2_000, 8_000)], Fraction(0, 1), Fraction(1, 1))
+    assert len(out5) == 1
+    assert (out5[0]["start_sample"], out5[0]["end_sample"]) == (2_000, 8_000)
+    assert ex5["clamped_by_video_bounds"] == [] and ex5["excluded_by_video_bounds"] == []
+    assert cfg.min_cut_ms == 80
+
+
 def test_safety_gates_reject_unknown_schema_and_illegal_cut_ranges() -> None:
     """R3D-001/R3D-003：未知 schema 与非法建议区间不得绕过自动剪辑门禁。"""
     report = {
