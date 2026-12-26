@@ -1,0 +1,10 @@
+local pm=resolve:GetProjectManager() local p=pm:GetCurrentProject()
+assert(p:GetName()=="V2_Lab_1226" and p:GetTimelineCount()==0,"fresh lab required")
+local mp=p:GetMediaPool()
+print("format",p:SetSetting("timelineFrameRate","30"),p:SetSetting("timelineResolutionWidth","1080"),p:SetSetting("timelineResolutionHeight","1920"))
+local orig=mp:ImportTimelineFromFile([[<REPO>/workspace/goal-20261226/20261216/rough.fcpxml]],{timelineName="Baseline",importSourceClips=true})
+print("original",orig and orig:GetName(),orig and orig:GetEndFrame())
+local t=mp:ImportTimelineFromFile([[<LAB>/V2_324.fcpxml]],{timelineName="V2_324",importSourceClips=true})
+print("lab",t and t:GetName(),t and t:GetEndFrame())
+if t then print("current",p:SetCurrentTimeline(t),t:GetStartFrame(),t:GetSetting("timelineFrameRate"),t:GetSetting("timelineResolutionWidth"),t:GetSetting("timelineResolutionHeight")) end
+print("SAVE",pm:SaveProject())

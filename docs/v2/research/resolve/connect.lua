@@ -1,0 +1,6 @@
+print("START V2",_VERSION, type(resolve),type(fusion),type(bmd),type(io),type(dofile),type(debug))
+local r=resolve or bmd.scriptapp('Resolve')
+print("version",r:GetProductName(),r:GetVersionString(),r:GetCurrentPage())
+local pm=r:GetProjectManager()
+print("project",pm:GetCurrentProject():GetName(),pm:GetCurrentProject():GetTimelineCount())
+print("END V2")

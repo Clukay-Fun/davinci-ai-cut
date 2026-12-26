@@ -1,0 +1,27 @@
+ID,种类,目录声明,对应文件,Git blob ID,结论
+arrow-straight,arrows,CC0-1.0,skills/editing-videos/graphics/arrows/arrow-straight.html | skills/editing-videos/graphics/arrows/arrow-straight.svg,cfd023f67af7814214258509619c8ecf821aeb9b | bb8a61add091a310bc8998d5e5c874eb7b4a53d4,保留用途和避用思路，外部图形引擎不纳入
+arrow-curved,arrows,CC0-1.0,skills/editing-videos/graphics/arrows/arrow-curved.html | skills/editing-videos/graphics/arrows/arrow-curved.svg,298fce182bc5fd8d98f653f9a032fd6b331d3623 | b60cd63ce6bbd4429c587a6d912392c37c3e54f2,保留用途和避用思路，外部图形引擎不纳入
+arrow-hand-drawn,arrows,CC0-1.0,skills/editing-videos/graphics/arrows/arrow-hand-drawn.html | skills/editing-videos/graphics/arrows/arrow-hand-drawn.svg,577435679db411bdba91ae34f6961a35b3efc0bf | 02d601c173198f9e6187581601c28667a13eec8b,保留用途和避用思路，外部图形引擎不纳入
+circle-hand-drawn,highlights,CC0-1.0,skills/editing-videos/graphics/highlights/circle-hand-drawn.html | skills/editing-videos/graphics/highlights/circle-hand-drawn.svg,dcb2b937db102d4afe4f0a8d8549ac3461407581 | b74b8851de78042e23cc042a052819955975bba3,保留用途和避用思路，外部图形引擎不纳入
+ring-highlight,highlights,CC0-1.0,skills/editing-videos/graphics/highlights/ring-highlight.html,8ee472de827f031a3c046d779d3f596c5109fb74,保留用途和避用思路，外部图形引擎不纳入
+box-highlight,highlights,CC0-1.0,skills/editing-videos/graphics/highlights/box-highlight.html,520e59e3fe34bafad9310bb0a774c81122ec0bf2,保留用途和避用思路，外部图形引擎不纳入
+underline-marker,underlines,CC0-1.0,skills/editing-videos/graphics/underlines/underline-marker.html,3de820c9fd53adbb69769b0224a060a0f5a28638,保留用途和避用思路，外部图形引擎不纳入
+underline-hand-drawn,underlines,CC0-1.0,skills/editing-videos/graphics/underlines/underline-hand-drawn.html | skills/editing-videos/graphics/underlines/underline-hand-drawn.svg,ffd11112578dcf7533ad8391bce61cd971fc12de | 8a54deada15b2fb91d3bc160bc167d2a360dac9b,保留用途和避用思路，外部图形引擎不纳入
+scribble-strike,underlines,CC0-1.0,skills/editing-videos/graphics/underlines/scribble-strike.html | skills/editing-videos/graphics/underlines/scribble-strike.svg,e17662679301b182bf5b3fd66db99eeaeb056db2 | 3da91ad613fff9ec48c7e19ce347762f8d4ce528,保留用途和避用思路，外部图形引擎不纳入
+spotlight-dim,focus,CC0-1.0,skills/editing-videos/graphics/focus/spotlight-dim.html,899d9c5136e78ac58c7007d8ff4d80bab0519134,保留用途和避用思路，外部图形引擎不纳入
+cursor-click-ripple,focus,CC0-1.0,skills/editing-videos/graphics/focus/cursor-click-ripple.html | skills/editing-videos/graphics/focus/cursor.svg,0761502cfec73a49e349216e1348eb90163f9137 | 99d0278bf5e9f587197dfa597906bf4e7b3b88a4,保留用途和避用思路，外部图形引擎不纳入
+callout-box,callouts,CC0-1.0,skills/editing-videos/graphics/callouts/callout-box.html,ab780666fa1d5e652ff9caf380c604d655cd71d8,保留用途和避用思路，外部图形引擎不纳入
+tooltip,callouts,CC0-1.0,skills/editing-videos/graphics/callouts/tooltip.html,ed67aa177ad1eb3b4a4de2812824b54bb1f9284f,保留用途和避用思路，外部图形引擎不纳入
+lower-third,text,CC0-1.0,skills/editing-videos/graphics/text/lower-third.html,160fc620f6dfc33e85f55a55e71ab551cc548301,保留用途和避用思路，外部图形引擎不纳入
+key-chips,text,CC0-1.0,skills/editing-videos/graphics/text/key-chips.html,fe4fae0c3bed1a2029fa025c4cc52de4d34a2bd8,保留用途和避用思路，外部图形引擎不纳入
+chapter-card,text,CC0-1.0,skills/editing-videos/graphics/text/chapter-card.html,53ec72058f30b32e928f01c66234bcd713bcfdf4,保留用途和避用思路，外部图形引擎不纳入
+step-counter,progress,CC0-1.0,skills/editing-videos/graphics/progress/step-counter.html,6fcc1f93861b57e3734f6017c5e9919d3c3f0c85,保留用途和避用思路，外部图形引擎不纳入
+progress-bar,progress,CC0-1.0,skills/editing-videos/graphics/progress/progress-bar.html,fef7416b5f6bb5ef7f8407639b786626b8e8ee09,保留用途和避用思路，外部图形引擎不纳入
+countdown,progress,CC0-1.0,skills/editing-videos/graphics/progress/countdown.html,0e079aabcddbf1c3b8619c40535e3d0bb4a1a4f5,保留用途和避用思路，外部图形引擎不纳入
+checkmark,status,CC0-1.0,skills/editing-videos/graphics/status/checkmark.html | skills/editing-videos/graphics/status/checkmark.svg,19446b71a9b9be688d7afe20357833d99abfd1e6 | 091777378c420c62b9423178e41d82cc7219a58e,保留用途和避用思路，外部图形引擎不纳入
+cross,status,CC0-1.0,skills/editing-videos/graphics/status/cross.html | skills/editing-videos/graphics/status/cross.svg,55ccbbb390de698c8911a2371c167faac520e56b | b3dce4a39478ff92a664a6754fe241b26f12a998,保留用途和避用思路，外部图形引擎不纳入
+before-after-split,layouts,CC0-1.0,skills/editing-videos/graphics/layouts/before-after-split.html,75e130eaa6962c0b90885a284f6b7bcebe6e96f6,保留用途和避用思路，外部图形引擎不纳入
+end-screen,layouts,CC0-1.0,skills/editing-videos/graphics/layouts/end-screen.html,4a31d500fcd943e53bbc7f9e66a0a5bd8870c3a2,保留用途和避用思路，外部图形引擎不纳入
+light-leak,overlays,CC0-1.0,skills/editing-videos/graphics/overlays/light-leak.html,9aba3e516eaf9038c6a894e8b1840c781fa7f099,保留用途和避用思路，外部图形引擎不纳入
+film-grain,overlays,CC0-1.0,skills/editing-videos/graphics/overlays/film-grain.html,987e9795943e889ab6f82bf7acc9177ae56067c3,保留用途和避用思路，外部图形引擎不纳入
+subscribe-prompt,cta,CC0-1.0,skills/editing-videos/graphics/cta/subscribe-prompt.html,5d19c3f9425d2e3b795e2c27ea94e9f71f728abc,保留用途和避用思路，外部图形引擎不纳入

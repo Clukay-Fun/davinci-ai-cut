@@ -1,0 +1,13 @@
+local pm=resolve:GetProjectManager()
+local p=pm:GetCurrentProject()
+assert(p and p:GetName()=="V2_Lab_1226","dedicated lab project only")
+local mp=p:GetMediaPool()
+local t=p:GetCurrentTimeline()
+assert(t and t:GetName()=="V2_324" and t:GetEndFrame()==324,"dedicated timeline only")
+local clips=t:GetItemListInTrack("video",1)
+local c=clips[3]
+assert(c and c:GetStart()==13 and c:GetDuration()==311)
+print("version",resolve:GetVersionString(),p:GetName())
+print("save B",pm:SaveProject(),pm:ExportProject(p:GetName(),[[<LAB>/V2_B.drp]],true))
+print("open",resolve:OpenPage("edit"))
+print("seek",t:SetCurrentTimecode("00:00:03:16"))

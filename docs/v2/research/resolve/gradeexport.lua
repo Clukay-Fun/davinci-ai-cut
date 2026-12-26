@@ -1,0 +1,15 @@
+local pm=resolve:GetProjectManager()
+local p=pm:GetCurrentProject()
+assert(p and p:GetName()=="V2_Lab_1226","dedicated lab project only")
+local mp=p:GetMediaPool()
+local t=p:GetCurrentTimeline()
+assert(t and t:GetName()=="V2_324" and t:GetEndFrame()==324,"dedicated timeline only")
+local clips=t:GetItemListInTrack("video",1)
+local c=clips[3]
+assert(c and c:GetStart()==13 and c:GetDuration()==311)
+local s=t:GrabStill()
+if s then print("DRX-Window",p:GetGallery():GetCurrentStillAlbum():ExportStills({s},[[<LAB>/]],"LabWindow","png")) end
+local g=clips[1]:GetNodeGraph()
+print("window result",g:ApplyGradeFromDRX([[<LAB>/V2Native_1.3.1.drx]],0))
+print("nodes after V1",clips[1]:GetNodeGraph():GetNumNodes())
+print("snapshot",pm:ExportProject("V2_Lab_1226",[[<LAB>/PreLUT.drp]],true))

@@ -1,0 +1,134 @@
+[
+ [
+  "20261216.mov",
+  {
+   "index": 0,
+   "codec_name": "hevc",
+   "codec_type": "video",
+   "width": 1920,
+   "height": 1080,
+   "r_frame_rate": "30/1",
+   "time_base": "1/600",
+   "start_pts": 0,
+   "start_time": "0.000000",
+   "duration_ts": 31715,
+   "duration": "52.858333",
+   "nb_frames": "1587",
+   "side_data_list": [
+    {}
+   ]
+  },
+  {
+   "index": 1,
+   "codec_name": "aac",
+   "codec_type": "audio",
+   "sample_rate": "48000",
+   "channels": 2,
+   "r_frame_rate": "0/0",
+   "time_base": "1/48000",
+   "start_pts": 321,
+   "start_time": "0.006687",
+   "duration_ts": 2537167,
+   "duration": "52.857646",
+   "nb_frames": "2481"
+  }
+ ],
+ [
+  "calibration.wav",
+  {
+   "index": 0,
+   "codec_name": "pcm_s16le",
+   "codec_type": "audio",
+   "sample_rate": "48000",
+   "channels": 2,
+   "r_frame_rate": "0/0",
+   "time_base": "1/48000",
+   "duration_ts": 518400,
+   "duration": "10.800000"
+  }
+ ],
+ [
+  "V2_A.mp4",
+  {
+   "index": 0,
+   "codec_name": "h264",
+   "codec_type": "video",
+   "width": 1080,
+   "height": 1920,
+   "r_frame_rate": "30/1",
+   "time_base": "1/15360",
+   "start_pts": 0,
+   "start_time": "0.000000",
+   "duration_ts": 165888,
+   "duration": "10.800000",
+   "nb_frames": "324"
+  },
+  {
+   "index": 1,
+   "codec_name": "aac",
+   "codec_type": "audio",
+   "sample_rate": "48000",
+   "channels": 2,
+   "r_frame_rate": "0/0",
+   "time_base": "1/48000",
+   "start_pts": 0,
+   "start_time": "0.000000",
+   "duration_ts": 522240,
+   "duration": "10.880000",
+   "nb_frames": "510"
+  },
+  {
+   "index": 2,
+   "codec_type": "data",
+   "r_frame_rate": "0/0",
+   "time_base": "1/15360",
+   "start_pts": 0,
+   "start_time": "0.000000",
+   "duration_ts": 165888,
+   "duration": "10.800000",
+   "nb_frames": "1"
+  }
+ ],
+ [
+  "V2_B.mp4",
+  {
+   "index": 0,
+   "codec_name": "h264",
+   "codec_type": "video",
+   "width": 1080,
+   "height": 1920,
+   "r_frame_rate": "30/1",
+   "time_base": "1/15360",
+   "start_pts": 0,
+   "start_time": "0.000000",
+   "duration_ts": 165888,
+   "duration": "10.800000",
+   "nb_frames": "324"
+  },
+  {
+   "index": 1,
+   "codec_name": "aac",
+   "codec_type": "audio",
+   "sample_rate": "48000",
+   "channels": 2,
+   "r_frame_rate": "0/0",
+   "time_base": "1/48000",
+   "start_pts": 0,
+   "start_time": "0.000000",
+   "duration_ts": 522240,
+   "duration": "10.880000",
+   "nb_frames": "510"
+  },
+  {
+   "index": 2,
+   "codec_type": "data",
+   "r_frame_rate": "0/0",
+   "time_base": "1/15360",
+   "start_pts": 0,
+   "start_time": "0.000000",
+   "duration_ts": 165888,
+   "duration": "10.800000",
+   "nb_frames": "1"
+  }
+ ]
+]
