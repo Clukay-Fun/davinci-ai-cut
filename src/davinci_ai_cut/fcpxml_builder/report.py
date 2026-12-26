@@ -116,6 +116,7 @@ def build_fcpxml(
     timeline_name: str | None = None,
     overwrite: bool = False,
 ) -> dict:
+    video = video.expanduser()
     if (input_srt is None) != (output_srt is None):
         raise InputMediaError("--input-srt 和 --output-srt 必须成对指定")
     map_output = map_output or output.with_suffix(".timeline_map.json")

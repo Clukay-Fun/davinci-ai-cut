@@ -29,12 +29,13 @@ def configure_parser(parser: argparse.ArgumentParser) -> None:
 
 
 def run_command(args: argparse.Namespace) -> int:
+    video = args.video.expanduser()
     report_path = args.report or args.output.with_suffix(".alignment.json")
-    inputs = [args.video, args.script, args.transcript, args.timeline_map]
+    inputs = [video, args.script, args.transcript, args.timeline_map]
     check_paths([args.output, report_path], inputs=inputs, overwrite=args.overwrite)
     transcript = read_json(args.transcript)
     timeline = TimelineMap.from_dict(read_json(args.timeline_map))
-    snapshot = verify_source_identity(transcript, args.video)
+    snapshot = verify_source_identity(transcript, video)
     subtitle, report = align_script(
         args.script.read_text(encoding="utf-8-sig"),
         transcript,
@@ -46,7 +47,7 @@ def run_command(args: argparse.Namespace) -> int:
     files = {report_path: json_text(report)}
     if subtitle:
         files[args.output] = subtitle
-    verify_source_snapshot_unchanged(snapshot, args.video)
+    verify_source_snapshot_unchanged(snapshot, video)
     write_outputs(files, inputs=inputs, overwrite=args.overwrite)
     if not subtitle:
         print(f"无可靠字幕，未新建或替换 SRT。仅写入差异报告 {report_path}", file=sys.stderr)

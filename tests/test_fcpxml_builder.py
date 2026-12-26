@@ -288,3 +288,12 @@ def test_reject_invalid_json(tmp_path, value):
     path.write_text(value)
     with pytest.raises(InputMediaError):
         read_json(path)
+
+
+def test_quoted_home_input_is_protected(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    video = tmp_path / "original.mov"
+    video.write_bytes(b"original")
+    with pytest.raises(OutputConflictError):
+        write_outputs({video: "other"}, inputs=[Path("~/original.mov")], overwrite=True)
+    assert video.read_bytes() == b"original"

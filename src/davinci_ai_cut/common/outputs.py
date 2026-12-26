@@ -38,7 +38,8 @@ def read_json(path: Path) -> dict:
 
 def check_paths(paths: list[Path], *, inputs: list[Path], overwrite: bool = False) -> None:
     """在构造输出字典前校验，以免同名键掩盖冲突。"""
-    reserved = [p.resolve() for p in inputs]
+    # 冻结模块会展开带引号的 ~/ 输入，比较时同时保护原始写法和展开后的路径。
+    reserved = [candidate.resolve() for p in inputs for candidate in (p, p.expanduser())]
     for path in paths:
         if path.is_symlink() or (path.exists() and not path.is_file()):
             raise OutputConflictError(f"输出不能是符号链接、目录或特殊文件：{path}")
