@@ -267,19 +267,20 @@ if args[1] == "recover" {
   }
   stop("waiting for crash dialog to close")
 }
-if args[1] == "next" {
+if ["next", "manager", "dismiss"].contains(args[1]) {
   let data = FileHandle.standardInput.readDataToEndOfFile()
   guard let verified = try JSONSerialization.jsonObject(with: data) as? [String: String],
     let previous = verified["project"], let nonce = verified["request"],
     nonce.range(of: "^[a-f0-9]{32}$", options: .regularExpression) != nil,
     previous.range(of: "^DAC_[a-f0-9]{32}(_restore)?$", options: .regularExpression) != nil,
-    previous != project, windows().count == 2
+    args[1] == "dismiss" ? previous == project : previous != project, windows().count == 2
   else { stop("unverified prior task") }
   let prior = target(previous)
   let console = unique(windows().filter { title($0).isEmpty }, "activity unknown")
   let fields = children(console).filter { role($0) == "AXTextArea" }
   guard fields.count == 2, content(fields[0]).isEmpty,
-    content(fields[1]).contains("DAC2/" + nonce + "/"),
+    let receipt = content(fields[1]).split(separator: "\n").last,
+    receipt.hasPrefix("DAC2/" + nonce + "/"), receipt.hasSuffix("/END"),
     !children(prior).contains(where: { ["经过编辑", "Edited"].contains(content($0)) }),
     let close = value(console, "AXCloseButton")
   else { stop("prior editor busy or unsaved") }
@@ -289,6 +290,20 @@ if args[1] == "next" {
   guard windows().count == 1,
     !children(active).contains(where: { ["经过编辑", "Edited"].contains(content($0)) })
   else { stop("prior editor changed") }
+  if args[1] == "dismiss" {
+    print("dismissed")
+    exit(0)
+  }
+  if args[1] == "manager" {
+    menu(["文件", "项目管理器…"])
+    usleep(700000)
+    let manager = unique(windows().filter { title($0) == "项目管理器" }, "manager not confirmed")
+    guard
+      children(manager).contains(where: { title($0) == "本地" && value($0, "AXValue") as? Int == 1 })
+    else { stop("local manager required") }
+    print("manager")
+    exit(0)
+  }
   menu(["文件", "新建项目…"])
   nameNewProject()
   exit(0)

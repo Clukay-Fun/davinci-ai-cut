@@ -238,7 +238,9 @@ local function run()
     if q.colors then colors(t) end
     if q.images then images(p,t) end
     if q.sound then sound(p,t) end
-    if q.step=="mix" or q.step=="duplicate" or q.step=="materialize" or q.step=="apply" or q.step=="bypass" or q.step=="confirmImport" then
+    if q.step=="attenuate" then
+        check(q.sound and out.attenuated and pm:SaveProject(),"save_attenuation")
+    elseif q.step=="mix" or q.step=="duplicate" or q.step=="materialize" or q.step=="apply" or q.step=="bypass" or q.step=="confirmImport" then
         check(pm:SaveProject(),"save")
     elseif q.filename and (q.step=="before" or q.step=="after" or q.step=="mixed" or q.step=="restored") then
         render(p,t)
