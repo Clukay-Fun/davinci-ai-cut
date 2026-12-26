@@ -46,6 +46,7 @@ class Cut:
     end: Fraction
     first: int
     stop: int
+    tail_guard: bool
 
     @property
     def applied(self) -> bool:
@@ -129,7 +130,8 @@ class TimelineMap:
         suggested = sum((c.end - c.start for c in self.cuts), Fraction(0))
         for c in self.cuts:
             if not c.applied:
-                dropped.append({"cut_index": c.index, "reason": "quantized_to_empty"})
+                reason = "preserve_tail_frame" if c.tail_guard else "quantized_to_empty"
+                dropped.append({"cut_index": c.index, "reason": reason})
                 continue
             a, b = c.first / self.fps, c.stop / self.fps
             applied.append(
@@ -141,6 +143,7 @@ class TimelineMap:
                     "source_end": fmt(b),
                     "head_retained": fmt(a - c.start),
                     "tail_retained": fmt(c.end - b),
+                    "tail_guard": c.tail_guard,
                 }
             )
         frames = self.duration * self.fps
@@ -148,6 +151,8 @@ class TimelineMap:
         warnings = []
         if tail:
             warnings.append(f"保留精确尾段 {fmt(tail)} 秒，需在 Resolve 检查尾帧取整与尾音。")
+        if any(c.tail_guard for c in self.cuts):
+            warnings.append("末次删除缩短一帧，避免不足一帧的尾段成为独立剪辑。")
         if self.source.get("vfr_status") == "mild_jitter":
             warnings.append("轻微帧间隔抖动，按探测的时间线帧率和视频相对秒映射。")
         return {
@@ -231,7 +236,10 @@ def build_timeline_map(
         if not previous_end <= start < end <= duration:
             raise InputMediaError(f"裁切区间 {i} 越界、逆序或重叠")
         previous_end = end
-        cut = Cut(i, Fraction(start), Fraction(end), ceil(start * fps), floor(end * fps))
+        first, stop = ceil(start * fps), floor(end * fps)
+        # 最后不足一帧的片段可能被 NLE 取整为零。只缩短删除，给尾段留一帧。
+        guard = first < stop and stop < duration * fps < stop + 1
+        cut = Cut(i, Fraction(start), Fraction(end), first, stop - int(guard), guard)
         records.append(cut)
         if cut.applied:
             keep_until(cut.first / fps)

@@ -61,6 +61,7 @@ def write_outputs(
     staged: dict[Path, Path] = {}
     backups: dict[Path, Path] = {}
     published: list[Path] = []
+    preserve_backups = False
     try:
         check_paths(paths, inputs=inputs, overwrite=overwrite)
         for path, data in files.items():
@@ -70,6 +71,8 @@ def write_outputs(
                 temp.write(data.encode("utf-8") if isinstance(data, str) else data)
         check_paths(paths, inputs=inputs, overwrite=overwrite)
         for path, temp_path in staged.items():
+            if path.exists() and any(path.samefile(other) for other in published):
+                raise OutputConflictError(f"多个输出指向同一文件：{path}")
             if overwrite and path.exists():
                 backup = temp_path.with_suffix(".bak")
                 os.link(path, backup)
@@ -79,13 +82,18 @@ def write_outputs(
                 os.link(temp_path, path)
             published.append(path)
     except BaseException:
+        preserve_backups = True
         for path in reversed(published):
             if path in backups:
                 # 恢复失败时保留备份，便于人工恢复。
-                os.replace(backups.pop(path), path)
+                os.replace(backups[path], path)
             else:
                 path.unlink(missing_ok=True)
+        preserve_backups = False
         raise
     finally:
-        for temporary in (*staged.values(), *backups.values()):
+        if not preserve_backups:
+            for backup in backups.values():
+                backup.unlink(missing_ok=True)
+        for temporary in staged.values():
             temporary.unlink(missing_ok=True)
