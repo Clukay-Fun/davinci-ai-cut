@@ -1031,6 +1031,12 @@ def require_mappable_transcript(data: TranscriptResult | dict[str, Any]) -> None
         - 若 time_mapping.mappable 不为 True，抛出 TranscriptUnusableError。
     """
     payload = data.to_dict() if isinstance(data, TranscriptResult) else data
+    if not isinstance(payload, dict):
+        raise TranscriptUnusableError("转录结果结构无效，必须为 JSON 对象。")
+    if payload.get("schema_version") != "1.1":
+        raise TranscriptUnusableError(
+            "仅支持 schema_version=1.1 的转录结果进入自动剪辑，请重新执行转录。"
+        )
     tm = payload.get("time_mapping") or {}
     if tm.get("mappable") is not True:
         status = tm.get("status", "unmapped_unknown")
@@ -1054,6 +1060,12 @@ def require_usable_transcript(data: TranscriptResult | dict[str, Any]) -> None:
           仍可读取、展示和人工检查，但会被拒绝用于自动剪辑并提示重新执行转录。
     """
     payload = data.to_dict() if isinstance(data, TranscriptResult) else data
+    if not isinstance(payload, dict):
+        raise TranscriptUnusableError("转录结果结构无效，必须为 JSON 对象。")
+    if payload.get("schema_version") != "1.1":
+        raise TranscriptUnusableError(
+            "仅支持 schema_version=1.1 的转录结果进入自动剪辑，请重新执行转录。"
+        )
     identity_errors = validate_source_identity_fields(payload.get("source"))
     tm = payload.get("time_mapping") or {}
     usability = payload.get("usability") or {}

@@ -397,6 +397,8 @@ def transcribe_video(
 
     config_snapshot = {k: v for k, v in asdict(cfg).items() if k != "model_dir"}
 
+    # 最终输出前再次复核，覆盖声学分析和 ASR 期间的普通并发修改/替换。
+    verify_source_snapshot_unchanged(source_snapshot, path)
     return TranscriptResult(
         schema_version=SCHEMA_VERSION,
         source=SourceInfo(

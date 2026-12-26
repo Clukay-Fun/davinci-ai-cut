@@ -11,9 +11,11 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import asdict, dataclass, field
+from fractions import Fraction
 from typing import Any, Literal
 
 from davinci_ai_cut.common.errors import DavinciAiCutError, InputMediaError
+from davinci_ai_cut.video_transcribe.models import validate_source_identity_fields
 
 # region 常量与异常定义
 
@@ -284,9 +286,18 @@ def require_usable_silence_report(data: SilenceReportResult | dict[str, Any]) ->
     if not isinstance(payload, dict):
         raise SilenceReportUnusableError("停顿报告结构无效，必须为 JSON 对象。")
 
-    usability = payload.get("usability") or {}
-    tm = payload.get("time_mapping") or {}
-    summary = payload.get("summary") or {}
+    if payload.get("schema_version") != SCHEMA_VERSION:
+        raise SilenceReportUnusableError(
+            f"仅支持 schema_version={SCHEMA_VERSION} 的停顿报告进入自动剪辑。"
+        )
+
+    usability = payload.get("usability")
+    tm = payload.get("time_mapping")
+    summary = payload.get("summary")
+    if not isinstance(usability, dict) or not isinstance(tm, dict) or not isinstance(summary, dict):
+        raise SilenceReportUnusableError(
+            "停顿报告缺少有效的 usability、time_mapping 或 summary 对象。"
+        )
 
     problems: list[str] = []
     if usability.get("usable_for_auto_cut") is not True:
@@ -295,6 +306,146 @@ def require_usable_silence_report(data: SilenceReportResult | dict[str, Any]) ->
         problems.append(f"报告不可用于自动剪辑（{detail}）")
     if tm.get("mappable") is not True:
         problems.append("time_mapping.mappable 不为 true，禁止下游自动剪辑。")
+
+    source = payload.get("source")
+    if not isinstance(source, dict):
+        problems.append("source 必须为对象。")
+    elif validate_source_identity_fields(source):
+        problems.extend(validate_source_identity_fields(source))
+
+    ranges = payload.get("suggested_cut_ranges")
+    if not isinstance(ranges, list):
+        problems.append("suggested_cut_ranges 必须为数组。")
+        ranges = []
+    total_samples = source.get("analysis_audio_sample_count") if isinstance(source, dict) else None
+    sample_rate = source.get("analysis_audio_sample_rate") if isinstance(source, dict) else None
+    video_offset = tm.get("video_offset") if isinstance(tm, dict) else None
+    try:
+        offset_frac = Fraction(video_offset) if isinstance(video_offset, str) else None
+    except (ValueError, ZeroDivisionError):
+        offset_frac = None
+        problems.append("time_mapping.video_offset 必须为合法分数秒字符串。")
+    if not _is_strict_int(sample_rate) or sample_rate <= 0:
+        problems.append("source.analysis_audio_sample_rate 必须为正整数。")
+        sample_rate = None
+    video_duration = source.get("video_duration") if isinstance(source, dict) else None
+    try:
+        video_duration_frac = Fraction(video_duration) if isinstance(video_duration, str) else None
+    except (ValueError, ZeroDivisionError):
+        video_duration_frac = None
+        problems.append("source.video_duration 必须为合法分数秒字符串。")
+    if not _is_strict_int(total_samples) or total_samples < 0:
+        problems.append("source.analysis_audio_sample_count 必须为非负整数。")
+        total_samples = None
+
+    previous_end: int | None = None
+    cut_spans: list[tuple[int, int]] = []
+    for idx, item in enumerate(ranges):
+        if not isinstance(item, dict):
+            problems.append(f"suggested_cut_ranges[{idx}] 必须为对象。")
+            continue
+        start = item.get("start_sample")
+        end = item.get("end_sample")
+        if not (_is_strict_int(start) and _is_strict_int(end)):
+            problems.append(f"suggested_cut_ranges[{idx}] 的采样边界必须为整数。")
+            continue
+        if start < 0 or end <= start:
+            problems.append(f"suggested_cut_ranges[{idx}] 不是合法半开区间。")
+        if total_samples is not None and end > total_samples:
+            problems.append(f"suggested_cut_ranges[{idx}] 超出有效音频范围。")
+        if sample_rate is not None:
+            expected_duration = Fraction(end - start, sample_rate)
+            wav_start = Fraction(start, sample_rate)
+            wav_end = Fraction(end, sample_rate)
+            if (
+                item.get("duration")
+                != f"{expected_duration.numerator}/{expected_duration.denominator}"
+            ):
+                problems.append(f"suggested_cut_ranges[{idx}] duration 与采样边界不一致。")
+            if (
+                item.get("wav_start_time") != f"{wav_start.numerator}/{wav_start.denominator}"
+                or item.get("wav_end_time") != f"{wav_end.numerator}/{wav_end.denominator}"
+            ):
+                problems.append(f"suggested_cut_ranges[{idx}] WAV 时间与采样边界不一致。")
+            if offset_frac is not None:
+                vs = Fraction(start, sample_rate) + offset_frac
+                ve = Fraction(end, sample_rate) + offset_frac
+                if (
+                    item.get("video_start_time") != f"{vs.numerator}/{vs.denominator}"
+                    or item.get("video_end_time") != f"{ve.numerator}/{ve.denominator}"
+                ):
+                    problems.append(f"suggested_cut_ranges[{idx}] 视频时间与 WAV 映射不一致。")
+                if video_duration_frac is None or vs < 0 or ve > video_duration_frac:
+                    problems.append(f"suggested_cut_ranges[{idx}] 超出有效视频时间范围。")
+        if previous_end is not None and start < previous_end:
+            problems.append("suggested_cut_ranges 必须有序且互不重叠。")
+        previous_end = end
+        cut_spans.append((start, end))
+
+    def _spans_overlap(left: list[tuple[int, int]], right: list[tuple[int, int]]) -> bool:
+        return any(ls < re and rs < le for ls, le in left for rs, re in right)
+
+    def _read_spans(field_name: str) -> list[tuple[int, int]]:
+        entries = payload.get(field_name)
+        if not isinstance(entries, list):
+            return []
+        result: list[tuple[int, int]] = []
+        for item in entries:
+            if (
+                isinstance(item, dict)
+                and _is_strict_int(item.get("start_sample"))
+                and _is_strict_int(item.get("end_sample"))
+            ):
+                result.append((item["start_sample"], item["end_sample"]))
+        return result
+
+    if _spans_overlap(cut_spans, _read_spans("speech_protection_ranges")):
+        problems.append("建议裁切与 speech_protection_ranges 重叠。")
+    if _spans_overlap(cut_spans, _read_spans("uncertain_ranges")):
+        problems.append("建议裁切与 uncertain_ranges 重叠。")
+
+    summary_count = summary.get("suggested_cut_count")
+    if not (_is_strict_int(summary_count) and summary_count == len(cut_spans)):
+        problems.append("summary.suggested_cut_count 与实际建议区间数量不一致。")
+    if sample_rate is not None:
+        actual_duration = Fraction(sum(e - s for s, e in cut_spans), sample_rate)
+        expected_duration = f"{actual_duration.numerator}/{actual_duration.denominator}"
+        if summary.get("suggested_cut_duration") != expected_duration:
+            problems.append("summary.suggested_cut_duration 与实际建议区间总时长不一致。")
+        cfg = payload.get("config_snapshot")
+        min_cut_ms = cfg.get("min_cut_ms") if isinstance(cfg, dict) else None
+        if _is_strict_int(min_cut_ms) and min_cut_ms >= 0:
+            for start, end in cut_spans:
+                if Fraction(end - start, sample_rate) < Fraction(min_cut_ms, 1000):
+                    problems.append("建议裁切区间小于 config_snapshot.min_cut_ms。")
+
+    candidates = payload.get("pause_candidates")
+    candidate_ids = (
+        {item.get("candidate_id") for item in candidates if isinstance(item, dict)}
+        if isinstance(candidates, list)
+        else set()
+    )
+    for idx, item in enumerate(ranges):
+        if isinstance(item, dict) and item.get("source_candidate_id") not in candidate_ids:
+            problems.append(f"suggested_cut_ranges[{idx}] 缺少合法停顿候选来源。")
+
+    for field_name in ("speech_protection_ranges", "uncertain_ranges"):
+        entries = payload.get(field_name)
+        if not isinstance(entries, list):
+            problems.append(f"{field_name} 必须为数组。")
+            continue
+        for idx, item in enumerate(entries):
+            if (
+                not isinstance(item, dict)
+                or not _is_strict_int(item.get("start_sample"))
+                or not _is_strict_int(item.get("end_sample"))
+            ):
+                problems.append(f"{field_name}[{idx}] 的采样边界无效。")
+                continue
+            if item["start_sample"] < 0 or item["end_sample"] <= item["start_sample"]:
+                problems.append(f"{field_name}[{idx}] 不是合法半开区间。")
+            if total_samples is not None and item["end_sample"] > total_samples:
+                problems.append(f"{field_name}[{idx}] 超出有效音频范围。")
 
     for key in (
         "overlap_with_protection_samples",

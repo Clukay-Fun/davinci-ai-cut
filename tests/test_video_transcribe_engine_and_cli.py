@@ -559,6 +559,7 @@ def test_t09_coverage_audit_failure_and_legacy_compat(
         "file_size_bytes": 1234,
     }
     base_legacy: dict[str, Any] = {
+        "schema_version": "1.1",
         "source": valid_source,
         "time_mapping": {"mappable": True},
         "usability": {
@@ -614,7 +615,7 @@ def test_t09_coverage_audit_failure_and_legacy_compat(
         "ownership_mismatch_nonzero_sample_count": 0,
     }
     require_usable_transcript({**base_legacy, "coverage": valid_cov})
-    with pytest.raises(TranscriptUnusableError, match="缺少 source 素材身份信息"):
+    with pytest.raises(TranscriptUnusableError, match="schema_version"):
         require_usable_transcript(
             {
                 "time_mapping": base_legacy["time_mapping"],
@@ -622,7 +623,7 @@ def test_t09_coverage_audit_failure_and_legacy_compat(
                 "coverage": valid_cov,
             }
         )
-    with pytest.raises(TranscriptUnusableError, match="缺少素材身份字段"):
+    with pytest.raises(TranscriptUnusableError, match="schema_version"):
         require_usable_transcript(
             {
                 "source": {"path": "legacy.mp4"},
@@ -708,6 +709,33 @@ def test_cli_exit_codes_pure_audio_and_no_probe_json(
     data = json.loads(out_json.read_text(encoding="utf-8"))
     assert data["usability"]["usable_for_auto_cut"] is False
     assert data["tokens"][0]["native_timestamp_raw"] == "Infinity"
+
+
+def test_transcribe_video_final_snapshot_recheck_rejects_asr_time_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3D-002：ASR 完成后源文件变化必须被最终快照复核拒绝。"""
+    video = tmp_path / "snapshot_final_check.mkv"
+    _gen_tone_video(video, duration=0.8, freq=440, amp=0.5)
+    model_dir = _make_fake_model_dir(tmp_path)
+    calls = 0
+
+    def _fail_on_final(_snapshot: Any, _path: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise InputMediaError("模拟 ASR 期间源文件修改，最终快照复核失败")
+
+    monkeypatch.setattr(transcribe_mod, "verify_source_snapshot_unchanged", _fail_on_final)
+    with pytest.raises(InputMediaError, match="最终快照复核"):
+        transcribe_video(
+            video,
+            config=TranscribeConfig(model_dir=str(model_dir)),
+            recognizer_factory=lambda _p, _c: _FakeRecognizer(
+                [_FakeResult("你", ["你"], [0.1], [])]
+            ),
+        )
+    assert calls == 2
 
 
 @pytest.mark.skipif(

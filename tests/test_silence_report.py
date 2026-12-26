@@ -609,3 +609,68 @@ def test_cli_entrypoints_exit_codes_atomic_write_and_overwrite_guards(tmp_path: 
         assert bad_payload["suggested_cut_ranges"] == []
         with pytest.raises(SilenceReportUnusableError):
             require_usable_silence_report(bad_payload)
+
+
+def test_safety_gates_reject_unknown_schema_and_illegal_cut_ranges() -> None:
+    """R3D-001/R3D-003：未知 schema 与非法建议区间不得绕过自动剪辑门禁。"""
+    report = {
+        "schema_version": "9.9",
+        "source": {"analysis_audio_sample_count": 1000},
+        "time_mapping": {"mappable": True},
+        "usability": {"status": "usable", "usable_for_auto_cut": True, "reasons": []},
+        "summary": {
+            "overlap_with_protection_samples": 0,
+            "overlap_with_uncertain_samples": 0,
+            "overlap_with_guarded_breath_samples": 0,
+        },
+        "suggested_cut_ranges": [{"start_sample": -1, "end_sample": 999999}],
+        "speech_protection_ranges": [],
+        "uncertain_ranges": [],
+    }
+    with pytest.raises(SilenceReportUnusableError):
+        require_usable_silence_report(report)
+
+    transcript = {
+        "schema_version": "9.9",
+        "source": {
+            "source_file_sha256": "a" * 64,
+            "file_size_bytes": 1,
+        },
+        "time_mapping": {"mappable": True},
+        "usability": {
+            "asr_timestamps_usable": True,
+            "usable_for_auto_cut": True,
+            "status": "usable",
+        },
+        "coverage": {
+            "input_coverage_complete": True,
+            "ownership_coverage_complete": True,
+            "nonzero_coverage_complete": True,
+            "uncovered_nonzero_sample_count": 0,
+            "ownership_mismatch_nonzero_sample_count": 0,
+        },
+    }
+    with pytest.raises(TranscriptUnusableError, match="schema_version"):
+        require_usable_transcript(transcript)
+
+
+def test_analyze_silence_runs_final_snapshot_recheck(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3D-002：停顿分析必须执行读取后和最终输出前两次快照复核。"""
+    video, tr_path, _ = _make_video_and_transcript(tmp_path)
+    calls = 0
+
+    def _fail_on_final(_snapshot: Any, _path: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise InputMediaError("模拟最终快照复核发现源文件已修改")
+
+    monkeypatch.setattr(
+        "davinci_ai_cut.silence_report.report.verify_source_snapshot_unchanged",
+        _fail_on_final,
+    )
+    with pytest.raises(InputMediaError, match="最终快照复核"):
+        analyze_silence(video, tr_path)
+    assert calls == 2

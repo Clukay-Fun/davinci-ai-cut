@@ -415,6 +415,7 @@ def analyze_pcm_samples(
         sample_rate=sample_rate,
         total_samples=total_samples,
         video_offset=video_offset,
+        video_duration=parse_rational(source_meta.get("video_duration")),
         cfg=cfg,
     )
 
@@ -604,6 +605,7 @@ def analyze_silence(
         "video_stream_index": meta.video_stream_index,
         "audio_stream_index": meta.audio_stream_index,
         "video_start_time": meta.video_start_time,
+        "video_duration": meta.duration,
         "audio_start_time": meta.audio_start_time,
         "analysis_audio_sample_rate": sr,
         "analysis_audio_channels": ch,
@@ -619,6 +621,8 @@ def analyze_silence(
             reasons=meta_errors,
         )
 
+    # 声学分析完成后、构造最终报告前再次复核源文件身份。
+    verify_source_snapshot_unchanged(snapshot, resolved_video)
     return analyze_pcm_samples(
         samples,
         sr,

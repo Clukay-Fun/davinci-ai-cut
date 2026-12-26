@@ -836,6 +836,7 @@ def generate_safe_cut_ranges(
     sample_rate: int,
     total_samples: int,
     video_offset: Fraction | None,
+    video_duration: Fraction | None = None,
     cfg: SilenceReportConfig,
 ) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]], list[tuple[int, int]]]:
     """
@@ -1049,8 +1050,16 @@ def generate_safe_cut_ranges(
                 )
 
     cut_spans = [(c["start_sample"], c["end_sample"]) for c in cuts]
+    previous_end: int | None = None
+    for start, end in cut_spans:
+        if previous_end is not None and start < previous_end:
+            raise AssertionError("建议裁切区间必须有序且互不重叠。")
+        previous_end = end
     for s, e in cut_spans:
         assert 0 <= s < e <= total_samples, f"裁切区间越界：[{s}, {e}) / {total_samples}"
+        if video_offset is not None and video_duration is not None:
+            assert sample_index_to_fraction(s, sample_rate) + video_offset >= 0
+            assert sample_index_to_fraction(e, sample_rate) + video_offset <= video_duration
     assert total_overlap_samples(cut_spans, prot_spans) == 0, "建议裁切与保护区间存在重叠。"
     assert total_overlap_samples(cut_spans, unc_spans) == 0, "建议裁切与不确定区间存在重叠。"
     assert total_overlap_samples(cut_spans, all_guarded_breath) == 0, "建议裁切与气声缓冲存在重叠。"
