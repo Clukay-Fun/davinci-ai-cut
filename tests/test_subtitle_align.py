@@ -276,3 +276,23 @@ def test_no_asr_and_no_coverage() -> None:
     del data["coverage"]
     with pytest.raises(DavinciAiCutError):
         align_script("你好", data, timeline)
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        ("3万元", "十三万元"),
+        ("三万元", "十三万元"),
+        ("30万元", "一百三十万元"),
+        ("30万元", "负三十万元"),
+        ("负30万元", "三十万元"),
+        ("3万", "三万五千元"),
+        ("5元", "一点五元"),
+        ("5", "百分之五"),
+    ],
+)
+def test_do_not_accept_substring_of_larger_amount(written, spoken):
+    srt, report = align_script("需要" + written, *_inputs("需要" + spoken))
+    assert [c.text for c in parse_srt(srt)] == ["需要"]
+    assert any(d["script"] == written and d["kind"] == "missing" for d in report["differences"])
+    assert any(d["heard"] == spoken for d in report["differences"])

@@ -8,8 +8,8 @@ from davinci_ai_cut.common.errors import InputMediaError
 from davinci_ai_cut.common.srt import parse_srt
 
 _NUMBER = re.compile(
-    r"[-−－]?[0-9０-９]+(?:[,，][0-9０-９]{3})*(?:[.．][0-9０-９]+)?(?:[万亿千百]?元|[万亿%％])?"
-    r"|[零〇一二两三四五六七八九十百千万亿]+元"
+    r"[-−－负]?[0-9０-９]+(?:[,，][0-9０-９]{3})*(?:[.．][0-9０-９]+)?(?:[万亿千百]?元|[万亿%％])?"
+    r"|负?[零〇一二两三四五六七八九十百千万亿]+元"
 )
 _DIGITS = str.maketrans("0123456789", "零一二三四五六七八九")
 
@@ -59,8 +59,9 @@ def _cardinal(digits: str) -> str:
 
 def _number_keys(raw: str) -> tuple[str, ...]:
     number = unicodedata.normalize("NFKC", raw)
-    if number[0].isalpha():
-        return (normalized(number),)
+    number = number.replace("负", "-")
+    if number.lstrip("-−")[0].isalpha():
+        return (normalized(raw),)
     negative = number.startswith(("-", "−"))
     digits, _, rest = number.lstrip("-−").replace(",", "").partition(".")
     suffix = number.lstrip("-−0123456789.,")
@@ -99,6 +100,22 @@ def script_units(script: str, *, srt: bool = False) -> list[Unit]:
     return units
 
 
+def _whole_number(heard: str, start: int, end: int) -> bool:
+    """不从较长数字中截取恰好与文案相同的片段，例如把十三万元配成三万元。"""
+    if start and (heard[start - 1].isnumeric() or heard[start - 1] in "负两"):
+        return False
+    if start >= 2 and heard[start - 1] == "点" and heard[start - 2].isnumeric():
+        return False
+    if heard.endswith("百分之", 0, start):
+        return False
+    if end < len(heard) and heard[end - 1] != "元":
+        if heard[end].isnumeric() or heard[end] == "两":
+            return False
+        if heard[end] == "点" and end + 1 < len(heard) and heard[end + 1].isnumeric():
+            return False
+    return True
+
+
 def match_units(units: list[Unit], heard: str) -> list[Step]:
     """编辑距离全局对齐，整组数字必须完整命中，不作单字纠错。
 
@@ -124,6 +141,8 @@ def match_units(units: list[Unit], heard: str) -> list[Step]:
             for index, key in enumerate(unit.keys):
                 start = j - len(key)
                 if start >= 0 and previous[start] <= score and heard.endswith(key, 0, j):
+                    if unit.number and not _whole_number(heard, start, j):
+                        continue
                     score = previous[start]
                     directions[j] = 3 + index
                     break
