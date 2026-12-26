@@ -36,6 +36,10 @@ else { stop("invalid task") }
 let project = args[2]
 let apps = NSRunningApplication.runningApplications(
   withBundleIdentifier: "com.blackmagic-design.DaVinciResolve")
+if args[1] == "assess" && apps.isEmpty {
+  print("absent")
+  exit(0)
+}
 if args[1] == "launch" {
   guard apps.isEmpty, AXIsProcessTrusted(),
     let session = CGSessionCopyCurrentDictionary() as? [String: Any],
@@ -144,6 +148,31 @@ func nameNewProject() {
   stop("creation not confirmed")
 }
 
+if args[1] == "assess" {
+  guard AXIsProcessTrusted(), !app.isHidden, !app.isTerminated,
+    let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+    session["CGSSessionScreenIsLocked"] as? Bool != true,
+    session["kCGSSessionOnConsoleKey"] as? Bool != false,
+    app.bundleURL?.path == "/Applications/DaVinci Resolve/DaVinci Resolve.app"
+  else { stop("unavailable or locked") }
+  let editors = windows().filter { title($0).hasPrefix("DaVinci Resolve by Blackmagic Design") }
+  let visible = (value(ax, "AXWindows") as? [AXUIElement]) ?? []
+  if visible.count == 1 && title(visible[0]) == "DaVinci Resolve问题报告" {
+    print("report")
+  } else if visible.count == 1 && title(visible[0]) == "项目管理器" && editors.isEmpty {
+    print("manager")
+  } else if editors.count == 1 {
+    let controls = children(editors[0])
+    if controls.contains(where: { role($0) == "AXButton" && title($0) == project }) {
+      print("target")
+    } else {
+      print("other")
+    }
+  } else {
+    stop("waiting for known editor or local manager")
+  }
+  exit(0)
+}
 if !app.isActive {
   guard let session = CGSessionCopyCurrentDictionary() as? [String: Any],
     session["CGSSessionScreenIsLocked"] as? Bool != true,

@@ -60,7 +60,7 @@ def build_parser() -> argparse.ArgumentParser:
     silence_parser.set_defaults(handler=silence_report_cli.run_silence_report_command)
 
     for name, module, help_text in (
-        ("v2", orchestrator, "V2 本机安全控制任务（16-A）。"),
+        ("v2", orchestrator, "V2 本机精剪、独立审片与安全控制任务。"),
         ("fcpxml-builder", fcpxml, "从安全停顿报告生成原片粗剪时间线、映射及可选 SRT。"),
         ("subtitle-align", subtitle, "以原文和转录时间证据生成剪后字幕与差异报告。"),
         ("cover-extract", cover, "按清晰度和相邻帧稳定性筛选原尺寸 PNG。"),

@@ -36,7 +36,10 @@ def decode(request, line):
 
 
 def invoke(action, project, request=None):
-    require(action in ("create", "call", "probe", "next", "recover", "launch"), "未授权的界面动作")
+    require(
+        action in ("create", "call", "probe", "next", "recover", "launch", "assess"),
+        "未授权的界面动作",
+    )
     try:
         result = subprocess.run(
             ["/usr/bin/swift", str(SWIFT), action, project],
