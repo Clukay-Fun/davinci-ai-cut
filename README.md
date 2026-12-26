@@ -4,18 +4,28 @@
 
 ## 当前进度
 
-按照 [AGENTS.md](AGENTS.md) 约定顺序推进，做到哪个模块建哪个目录：
+当前进度：**3/8 模块已完成并冻结**，下一模块为 `fcpxml_builder`（待按 Workflow V2.0 进入阶段 A）。按照 [AGENTS.md](AGENTS.md) 约定顺序推进，做到哪个模块建哪个目录：
 
-1. `video_probe`：**已实现**（CLI 子命令 `probe`）
-2. `video_transcribe`：**已实现（PR #3 已合入，阶段 3C 升级素材身份契约 `schema_version = "1.1"`）**（CLI 子命令 `transcribe`；使用单一引擎 SenseVoice INT8 + Python `sherpa-onnx==2.0.1` CPU 本地离线推理；输出版本化 `transcript.json`，含素材文件 SHA-256 与字节大小指纹、原生 token 时间点、声学语音区域、覆盖审计与音频 PTS 时间映射审计）
-3. `silence_report`：**已实现（阶段 3C 本地开发提交待审查）**（CLI 子命令 `silence-report`；基于 16kHz 声学分析与 `schema 1.1` 转录结果检测停顿及疑似换气，输出 `silence_report` `schema_version = "1.0"` JSON，仅产出裁切时间区间）
-4. `fcpxml_builder`：未开始（完成后暂停实测；计划参考 `protectCaptionSpeechRanges` 用转写时间戳保护语音区间，并同时输出按剪切后时间线重算的 `.srt`）
-5. `subtitle_align`：未开始（完成后暂停实测；计划参考 `core/transcribe.ts` 与 `core/align.ts` 算法并同步迁移对应测试用例）
+1. `video_probe`：**已完成并冻结**（CLI 子命令 `probe`）
+2. `video_transcribe`：**已完成并冻结（PR #3 已合入，后续升级素材身份契约 `schema_version = "1.1"`）**（CLI 子命令 `transcribe`；使用单一引擎 SenseVoice INT8 + Python `sherpa-onnx==2.0.1` CPU 本地离线推理；输出版本化 `transcript.json`，含素材文件 SHA-256 与字节大小指纹、原生 token 时间点、声学语音区域、覆盖审计与音频 PTS 时间映射审计）
+3. `silence_report`：**已完成并冻结（PR #4 已合入）**（CLI 子命令 `silence-report`；基于 16kHz 声学分析与 `schema 1.1` 转录结果检测停顿及疑似换气，输出 `silence_report` `schema_version = "1.0"` JSON，仅产出裁切时间区间）
+4. `fcpxml_builder`：未开始（**下一模块**；合并前须完成 DaVinci Resolve 免费版导入与时间线人工验收；计划参考 `protectCaptionSpeechRanges` 用转写时间戳保护语音区间，并同时输出按剪切后时间线重算的 `.srt`）
+5. `subtitle_align`：未开始（合并前须完成原文字幕对齐与实际字幕效果人工验收；计划参考 `core/transcribe.ts` 与 `core/align.ts` 算法并同步迁移对应测试用例）
 6. `cover_extract`：未开始（计划参考 `core/daily-cover.ts` 候选帧清晰度/动作量打分算法并同步迁移对应测试用例）
 7. `reference_analyze`：未开始（计划参考 `compare` 中的场景切点检测与响度包络相关算法并同步迁移对应测试用例）
-8. `video_review`：未开始（完成后暂停实测；放弃工程几何断言，仅借鉴安全区比例、挡脸阈值与抽帧查重影经验）
+8. `video_review`：未开始（合并前须完成真实成片检查与结果可用性人工验收；放弃工程几何断言，仅借鉴安全区比例、挡脸阈值与抽帧查重影经验）
 
 迁移约定：每次迁移算法时同步迁移对应测试用例；不迁移网页工作台和渲染管线。
+
+## 开发流程（Workflow V2.0）
+
+本项目采用三阶段协作流程：
+
+- **阶段 A（需求与技术方案）**：确定模块目标、接口契约、技术方案与验收标准。
+- **阶段 B（开发与本地验收）**：一次性完成实现、测试、真实素材验证、文档更新并创建 PR。
+- **阶段 C（最终审查与合并）**：完成 PR 审查、必要人工验收后授权合并并清理分支。
+
+角色分工：Gemini 主导开发，Tu 负责方案决策、最终审查与合并授权，Astra 按需参与复杂问题独立审查。模块 4（`fcpxml_builder`）、模块 5（`subtitle_align`）、模块 8（`video_review`）在合并前须通过人工验收。详细开发规范、冻结策略及缺陷分级标准以 [AGENTS.md](AGENTS.md) 为准。
 
 ## 环境要求
 
