@@ -553,8 +553,13 @@ def test_t09_coverage_audit_failure_and_legacy_compat(
     assert payload["coverage"]["nonzero_coverage_complete"] is False
     assert payload["usability"]["status"] == "unusable_incomplete_coverage"
 
-    # F01：旧版缺少 coverage、coverage=null、结构错误或标记不一致时，必须拒绝自动剪辑准入
+    # F01 + 阶段 3C：旧版缺少身份字段或缺少 coverage 时，必须拒绝自动剪辑准入
+    valid_source: dict[str, Any] = {
+        "source_file_sha256": "a" * 64,
+        "file_size_bytes": 1234,
+    }
     base_legacy: dict[str, Any] = {
+        "source": valid_source,
         "time_mapping": {"mappable": True},
         "usability": {
             "status": "usable",
@@ -600,7 +605,7 @@ def test_t09_coverage_audit_failure_and_legacy_compat(
         with pytest.raises(TranscriptUnusableError, match="音频覆盖审计未通过"):
             require_usable_transcript({**base_legacy, "coverage": bad_cov})
 
-    # 完整合规 coverage 应正常通过
+    # 完整合规 coverage 应正常通过；但缺失身份字段的旧版 schema 1.0 必须拒绝
     valid_cov = {
         "input_coverage_complete": True,
         "ownership_coverage_complete": True,
@@ -609,6 +614,23 @@ def test_t09_coverage_audit_failure_and_legacy_compat(
         "ownership_mismatch_nonzero_sample_count": 0,
     }
     require_usable_transcript({**base_legacy, "coverage": valid_cov})
+    with pytest.raises(TranscriptUnusableError, match="缺少 source 素材身份信息"):
+        require_usable_transcript(
+            {
+                "time_mapping": base_legacy["time_mapping"],
+                "usability": base_legacy["usability"],
+                "coverage": valid_cov,
+            }
+        )
+    with pytest.raises(TranscriptUnusableError, match="缺少素材身份字段"):
+        require_usable_transcript(
+            {
+                "source": {"path": "legacy.mp4"},
+                "time_mapping": base_legacy["time_mapping"],
+                "usability": base_legacy["usability"],
+                "coverage": valid_cov,
+            }
+        )
 
 
 def test_cli_exit_codes_pure_audio_and_no_probe_json(

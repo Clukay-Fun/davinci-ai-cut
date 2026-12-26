@@ -7,8 +7,8 @@
 按照 [AGENTS.md](AGENTS.md) 约定顺序推进，做到哪个模块建哪个目录：
 
 1. `video_probe`：**已实现**（CLI 子命令 `probe`）
-2. `video_transcribe`：**已实现（已完成阶段 2D 验收，PR #3 审查中）**（CLI 子命令 `transcribe`；使用单一引擎 SenseVoice INT8 + Python `sherpa-onnx==2.0.1` CPU 本地离线推理；输出版本化 `transcript.json`，含原生 token 时间点、声学语音区域与音频 PTS 时间映射审计）
-3. `silence_report`：未开始（计划用 Python 重写 `Media Workspace` 的 `core/silence.ts` 算法并同步迁移对应测试用例）
+2. `video_transcribe`：**已实现（PR #3 已合入，阶段 3C 升级素材身份契约 `schema_version = "1.1"`）**（CLI 子命令 `transcribe`；使用单一引擎 SenseVoice INT8 + Python `sherpa-onnx==2.0.1` CPU 本地离线推理；输出版本化 `transcript.json`，含素材文件 SHA-256 与字节大小指纹、原生 token 时间点、声学语音区域、覆盖审计与音频 PTS 时间映射审计）
+3. `silence_report`：**已实现（阶段 3C 本地开发提交待审查）**（CLI 子命令 `silence-report`；基于 16kHz 声学分析与 `schema 1.1` 转录结果检测停顿及疑似换气，输出 `silence_report` `schema_version = "1.0"` JSON，仅产出裁切时间区间）
 4. `fcpxml_builder`：未开始（完成后暂停实测；计划参考 `protectCaptionSpeechRanges` 用转写时间戳保护语音区间，并同时输出按剪切后时间线重算的 `.srt`）
 5. `subtitle_align`：未开始（完成后暂停实测；计划参考 `core/transcribe.ts` 与 `core/align.ts` 算法并同步迁移对应测试用例）
 6. `cover_extract`：未开始（计划参考 `core/daily-cover.ts` 候选帧清晰度/动作量打分算法并同步迁移对应测试用例）
@@ -37,6 +37,8 @@ uv run python scripts/check_env.py
 ```bash
 uv run davinci-ai-cut --help
 uv run davinci-ai-cut probe --help
+uv run davinci-ai-cut transcribe --help
+uv run davinci-ai-cut silence-report --help
 ```
 
 ### `video_probe`：探测视频元数据与疑似 VFR
@@ -123,7 +125,8 @@ uv run python -m davinci_ai_cut.video_transcribe /path/to/video.mp4 \
   - `0`：正常完成且时间映射与 ASR 时间戳均可安全用于自动剪辑（不代表已通过阶段 2D 人工验收）。
   - `1`：参数解析、输入、模型、外部工具、推理或输出路径冲突错误。
   - `2`：转录已完成并输出诊断 JSON，但时间映射不可靠、存在严重 ASR 时间戳异常、无可用语音区域或非零音频覆盖/ownership 审计未通过，禁止直接用于自动剪辑。
-- **数据契约**（`schema_version = "1.0"`，序列化强制 `allow_nan=False`）：
+- **数据契约**（`schema_version = "1.1"`，序列化强制 `allow_nan=False`）：
+  - `source` 新增必填素材身份指纹字段：`source_file_sha256`（64 位小写十六进制 SHA-256）与 `file_size_bytes`（非负整数，排除 `bool`）；处理前采集单次句柄快照并在读取阶段结束后复核并发修改/替换。历史 `schema 1.0` JSON 仍可只读读取、展示与人工检查，但缺少身份字段时会被 `require_usable_transcript` 与 `verify_source_identity` 拒绝进入自动剪辑流程并提示重新转录。`audio_wav_sha256` 暂不强制。
   - 所有规范化时间字段为精确分数秒字符串 `"分子/分母"`；ASR 浮点时间戳按微秒定标（`1/1000000` 秒）量化转换并同时保留原始浮点值（非有限值序列化为字符串），不宣称无舍入误差或提升模型原生 `60ms` 分辨率。
   - `usability` 严格区分 `time_mapping_mappable`、`asr_timestamps_usable`、`unusable_no_speech_region` 与 `unusable_incomplete_coverage`；`usable_for_auto_cut=true` **仅表示满足当前技术准入条件**，不保证 ASR 文本准确或无底噪幻觉。下游校验可调用 `require_mappable_transcript` 与 `require_usable_transcript`。
   - 顶层 `coverage` 提供基于整数采样半开区间的输入覆盖与 ownership 一致性审计摘要（含 `uncovered_nonzero_sample_count`、`ownership_mismatch_nonzero_sample_count`、`gap_fallback_chunk_count`、`fallback_token_count` 与轻量 `rms_diagnostics`）；`ChunkRecord` 暴露 `region_methods` / `is_fallback`，`TokenRecord` 暴露 `source_method` / `is_fallback_source`，下游无需解析中文 `warning`。上述来源标记仅表示分段/识别来源，**不是幻觉判定，也不是逐采样点的确定语音分类**，严禁据此自动删除 token。
@@ -141,6 +144,57 @@ uv run python -m davinci_ai_cut.video_transcribe /path/to/video.mp4 \
   - **粗粒度 `time_base` 量化规则**：仅在无负向重叠、单次间隙 `<= 1 tick`、`pts_span - priming` 与 `wav_duration` 偏差 `<= 2 ticks` 且任意包累计偏移相对均匀线性斜率偏离 `<= 2 ticks` 时，才将 `duration` 向下取整量化噪声豁免为非物理漂移。
   - 源文件保护覆盖规范化路径、符号链接及硬链接/`samefile`，即使指定 `--overwrite` 也严禁覆盖输入素材。
 
+### `silence_report`：停顿、疑似换气检测与安全裁切区间报告
+
+基于阶段 3B.1/3B.2 已通过人工验收的 `B_balanced` 方案实现（16kHz 单声道声学多特征分析 + `10ms` 粗检 + 连续 `K=4` 采样细边界定位 + 通用四层语音保护拆分重验 + 疑似换气局部证据判定）。
+
+```bash
+# 统一 CLI 入口（不传 --output 则输出到 stdout）
+uv run davinci-ai-cut silence-report /path/to/video.mp4 \
+  --transcript workspace/transcript.json \
+  --output workspace/silence_report.json
+
+# 独立模块入口与可选阈值参数（以下均为默认值）
+uv run python -m davinci_ai_cut.silence_report /path/to/video.mp4 \
+  --transcript workspace/transcript.json \
+  --min-pause-ms 300 \
+  --window-ms 10 \
+  --keep-head-ms 80 \
+  --keep-tail-ms 80 \
+  --edge-keep-ms 150 \
+  --min-cut-ms 80 \
+  --output workspace/silence_report.json
+```
+
+参数说明：
+
+- `--min-pause-ms`（默认 `300`）：独立停顿最小候选阈值，**严格 `>` 判定**（`16kHz` 下 `4784` 采样 `299ms` 与 `4800` 采样 `300ms` 排除，`4816` 采样 `301ms` 入选）。经语音保护拆分后的独立停顿会重新校验该阈值；**扣完边缘保留量后不再二次要求 `> 300ms`**。
+- `--window-ms`（默认 `10`）：非重叠声学粗检窗口长度（ms）；细边界采用连续 `K=4` 采样过门限（未命中保守回退至粗检边界）。
+- `--keep-head-ms` / `--keep-tail-ms`（默认 `80` / `80`）：内部停顿两侧保留余量（ms）。
+- `--edge-keep-ms`（默认 `150`）：素材首尾停顿靠语音侧保留余量（ms）。
+- `--min-cut-ms`（默认 `80`）：最终建议裁切最小时长（`>=` 判定，ms）。
+- `--output` / `--overwrite`：原子写入并双重禁止覆盖原始视频与输入 `transcript.json`。
+
+退出码语义：
+
+- `0`：正常生成可用报告（包括没有建议裁切区间的正常报告）。
+- `1`：参数、文件、依赖、并发修改或执行错误。
+- `2`：输入契约、时间映射、素材身份（大小/SHA-256）、覆盖审计、元数据一致性或声学可靠性不足；已尽可能输出零裁切结构化诊断 JSON，禁止自动剪辑。
+
+输入与输出契约（独立 `schema_version = "1.0"`，`allow_nan=False`）：
+
+- 强制校验 `transcript.json`（`schema 1.1`）身份字段、覆盖审计与时间映射，并对输入视频执行 `file_size_bytes` 快速短路与流式 SHA-256 核对。
+- 输出包含 `schema_version`、`source`、`config_snapshot`、`time_mapping`、`acoustic_summary`、`acoustic_regions`、`speech_protection_ranges`、`pause_candidates`、`suggested_cut_ranges`、`uncertain_ranges`、`exclusions`、`summary`、`usability` 与 `warnings`。
+- 严格采用整数采样半开区间与 `Fraction` 分数秒坐标（不可映射时视频时间为 `null`）；所有 `suggested_cut_ranges` 强制与保护区间、不确定区间及气声缓冲零重叠；不执行视频帧量化。
+- 下游可调用 `require_usable_silence_report` 执行安全准入校验。
+
+### 正式音频架构约束（Q03-01 结论）
+
+- `16kHz` 单声道 WAV 仅用于 SenseVoice ASR 与声学分析，不得用作人工最终听感评估或成片音轨。
+- 人工剪辑试听统一使用原生采样率、原生声道与无损 PCM。
+- `silence_report` 只输出结构化裁切时间区间；后续 `fcpxml_builder` 必须引用原始音视频素材，严禁以分析 WAV 替换原始音轨。
+- 未经批准不引入自动增益、降噪、EQ、变速或变调。
+
 ## 开发与检查
 
 ```bash
@@ -156,7 +210,8 @@ src/davinci_ai_cut/
   cli.py           统一命令行入口
   common/          精确有理数时间换算与统一异常
   video_probe/     视频元数据与疑似 VFR 探测模块
-  video_transcribe/ 本地 SenseVoice 离线语音转录与时间映射审计模块
+  video_transcribe/ 本地 SenseVoice 离线语音转录、素材身份快照与时间映射审计模块
+  silence_report/  停顿/疑似换气检测与安全裁切区间报告模块
 tests/             单元与集成测试（动态生成临时样本，不提交素材）
 scripts/           环境检查脚本
 workspace/         本地素材与输出（已加入 .gitignore，不提交）

@@ -10,10 +10,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import os
+import re
+import stat
 from dataclasses import asdict, dataclass, field
 from fractions import Fraction
+from pathlib import Path
 from typing import Any, Literal
 
 from davinci_ai_cut.common.errors import DavinciAiCutError, InputMediaError
@@ -21,7 +26,9 @@ from davinci_ai_cut.common.time_math import format_fraction
 
 # region 常量与类型别名
 
-SCHEMA_VERSION = "1.0"
+SCHEMA_VERSION = "1.1"
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_HASH_CHUNK_BYTES = 1024 * 1024
 # 微秒定标量化因子：Fraction 仅保证后续换算不引入额外漂移，
 # 从 float 转为微秒 Fraction 属于明确的量化转换，不提升模型原生 60ms 分辨率。
 QUANTIZATION_SCALE = 1_000_000
@@ -317,7 +324,7 @@ class TranscribeConfig:
 @dataclass(frozen=True)
 class SourceInfo:
     """
-    输入媒体源信息（来自 video_probe 实时探测）。
+    输入媒体源信息（来自 video_probe 实时探测与源文件身份快照）。
 
     参数:
         - path: 输入视频绝对路径（仅运行时填写，不含硬编码个人路径）。
@@ -329,9 +336,11 @@ class SourceInfo:
         - audio_start_time: 主音频起始时间（秒，精确分数字符串）；缺失为 None。
         - audio_sample_rate: 源音频采样率（Hz）；缺失为 None。
         - audio_channels: 源音频声道数；缺失为 None。
+        - source_file_sha256: 原始输入视频完整内容的 64 位小写十六进制 SHA-256 摘要。
+        - file_size_bytes: 原始输入视频字节大小（非负整数，非 bool）。
 
     功能:
-        - 记录输入文件及流级起始时间基准。
+        - 记录输入文件身份指纹及流级起始时间基准。
     """
 
     path: str
@@ -343,6 +352,33 @@ class SourceInfo:
     audio_start_time: str | None
     audio_sample_rate: int | None
     audio_channels: int | None
+    source_file_sha256: str
+    file_size_bytes: int
+
+
+@dataclass(frozen=True)
+class SourceFileSnapshot:
+    """
+    原始输入视频文件在单次读取时的身份快照（用于并发修改防护）。
+
+    参数:
+        - path: 规范化后的源文件路径。
+        - sha256: 64 位小写十六进制 SHA-256 摘要。
+        - file_size_bytes: 文件字节大小。
+        - st_dev: 文件所在设备编号。
+        - st_ino: 文件 inode 编号。
+        - st_mtime_ns: 文件纳秒级修改时间。
+
+    功能:
+        - 支撑转录处理前后及下游身份校验时的并发修改/替换检测。
+    """
+
+    path: Path
+    sha256: str
+    file_size_bytes: int
+    st_dev: int
+    st_ino: int
+    st_mtime_ns: int
 
 
 @dataclass(frozen=True)
@@ -706,11 +742,11 @@ class TokenRecord:
 @dataclass(frozen=True)
 class TranscriptResult:
     """
-    video_transcribe 模块顶层版本化输出数据结构（schema_version="1.0"）。
+    video_transcribe 模块顶层版本化输出数据结构（schema_version="1.1"）。
 
     参数:
         - schema_version: 数据契约版本号。
-        - source: 输入媒体源元数据。
+        - source: 输入媒体源元数据与文件身份指纹（SHA-256 与字节大小）。
         - engine: 单一 SenseVoice 引擎与模型信息。
         - audio: 提取后的统一 WAV 信息。
         - time_mapping: PTS 连续性检测与时间映射状态。
@@ -723,6 +759,7 @@ class TranscriptResult:
         - dropped_overlap_tokens: 被归属窗排除的重叠区 token 诊断记录。
         - warnings: 全局警告与诊断说明列表。
         - config_snapshot: 关键运行阈值快照。
+        - coverage: 非零音频输入覆盖与 ownership 审计摘要。
 
     功能:
         - 严格禁止 NaN/Infinity 序列化，保证 JSON 可被下游稳定解析。
@@ -768,7 +805,219 @@ class TranscriptResult:
 
 # endregion
 
-# region 下游阻断校验辅助函数
+# region 素材身份快照与下游阻断校验辅助函数
+
+
+def snapshot_source_file(
+    video_path: str | Path,
+    *,
+    chunk_size: int = _HASH_CHUNK_BYTES,
+) -> SourceFileSnapshot:
+    """
+    对原始输入视频执行单次文件句柄打开、普通文件校验与流式 SHA-256 身份快照。
+
+    参数:
+        - video_path: 输入视频文件路径。
+        - chunk_size: 流式读取分块大小（字节），默认 1 MiB。
+
+    功能:
+        - 打开前后校验 (st_dev, st_ino) 防护打开瞬间符号链接切换。
+        - 读取前后校验 (st_dev, st_ino, st_size, st_mtime_ns) 与累计读取字节数一致。
+        - 所有文件访问、目录、权限或并发修改异常统一包装为 InputMediaError。
+    """
+    if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size <= 0:
+        raise InputMediaError("chunk_size 必须为大于 0 的整数。")
+    try:
+        resolved = Path(video_path).expanduser().resolve()
+    except (OSError, RuntimeError) as exc:
+        raise InputMediaError(f"无法解析输入文件路径：{video_path}（{exc}）") from exc
+
+    try:
+        st_path = os.stat(resolved)
+    except FileNotFoundError as exc:
+        raise InputMediaError(f"输入文件不存在：{resolved}") from exc
+    except PermissionError as exc:
+        raise InputMediaError(f"无权限读取输入文件：{resolved}") from exc
+    except OSError as exc:
+        raise InputMediaError(f"无法访问输入文件：{resolved}（{exc}）") from exc
+
+    if not stat.S_ISREG(st_path.st_mode):
+        raise InputMediaError(f"输入路径不是普通文件：{resolved}")
+
+    try:
+        with resolved.open("rb") as fh:
+            st_before = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st_before.st_mode):
+                raise InputMediaError(f"输入路径不是普通文件：{resolved}")
+            if (st_path.st_dev, st_path.st_ino) != (st_before.st_dev, st_before.st_ino):
+                raise InputMediaError(f"输入文件在打开期间被替换：{resolved}")
+            digest = hashlib.sha256()
+            total_read = 0
+            while True:
+                buf = fh.read(chunk_size)
+                if not buf:
+                    break
+                total_read += len(buf)
+                digest.update(buf)
+            st_after = os.fstat(fh.fileno())
+    except InputMediaError:
+        raise
+    except PermissionError as exc:
+        raise InputMediaError(f"无权限读取输入文件：{resolved}") from exc
+    except OSError as exc:
+        raise InputMediaError(f"读取输入文件失败：{resolved}（{exc}）") from exc
+
+    if (st_before.st_dev, st_before.st_ino, st_before.st_size, st_before.st_mtime_ns) != (
+        st_after.st_dev,
+        st_after.st_ino,
+        st_after.st_size,
+        st_after.st_mtime_ns,
+    ) or total_read != st_before.st_size:
+        raise InputMediaError(f"读取期间输入文件被并发修改，已中止：{resolved}")
+
+    return SourceFileSnapshot(
+        path=resolved,
+        sha256=digest.hexdigest(),
+        file_size_bytes=st_before.st_size,
+        st_dev=st_before.st_dev,
+        st_ino=st_before.st_ino,
+        st_mtime_ns=st_before.st_mtime_ns,
+    )
+
+
+def verify_source_snapshot_unchanged(
+    snapshot: SourceFileSnapshot,
+    video_path: str | Path,
+) -> None:
+    """
+    轻量复核输入文件在处理期间是否被原地修改、替换或删除。
+
+    参数:
+        - snapshot: 处理前采集的 SourceFileSnapshot。
+        - video_path: 输入视频文件路径。
+
+    功能:
+        - 仅调用 os.stat 对比 (st_dev, st_ino, st_size, st_mtime_ns)，不重读大文件。
+        - 任一属性变化或文件不可访问均抛出 InputMediaError。
+    """
+    try:
+        resolved = Path(video_path).expanduser().resolve()
+        st_now = os.stat(resolved)
+    except (OSError, RuntimeError) as exc:
+        raise InputMediaError(f"处理期间输入文件不可访问或被移除：{video_path}（{exc}）") from exc
+
+    if not stat.S_ISREG(st_now.st_mode) or (
+        st_now.st_dev,
+        st_now.st_ino,
+        st_now.st_size,
+        st_now.st_mtime_ns,
+    ) != (snapshot.st_dev, snapshot.st_ino, snapshot.file_size_bytes, snapshot.st_mtime_ns):
+        raise InputMediaError(f"处理期间输入文件发生修改或替换，拒绝生成混合版本结果：{resolved}")
+
+
+def validate_source_identity_fields(source: Any) -> list[str]:
+    """
+    零磁盘 I/O 校验 source.source_file_sha256 与 source.file_size_bytes 字段存在性与格式。
+
+    参数:
+        - source: TranscriptResult.source 序列化后的字典。
+
+    功能:
+        - 历史 schema 1.0 缺少任一字段时返回明确说明并提示重新执行转录。
+        - 拒绝大写十六进制、长度不符、非字符串 SHA-256 及 bool/负数/非整数文件大小。
+    """
+    if not isinstance(source, dict):
+        return [
+            "缺少 source 素材身份信息"
+            "（历史 JSON 仍可读取/检查，但不可用于自动剪辑，请重新执行转录）"
+        ]
+    missing: list[str] = []
+    if "source_file_sha256" not in source:
+        missing.append("source_file_sha256")
+    if "file_size_bytes" not in source:
+        missing.append("file_size_bytes")
+    if missing:
+        return [
+            f"缺少素材身份字段 {', '.join(missing)}"
+            "（历史 schema 1.0 JSON 仍可只读读取、展示和人工检查，"
+            "但不可用于自动剪辑，请重新执行转录）"
+        ]
+
+    errors: list[str] = []
+    sha = source.get("source_file_sha256")
+    size = source.get("file_size_bytes")
+    if not isinstance(sha, str) or not _SHA256_HEX_RE.match(sha):
+        errors.append(f"source_file_sha256 格式非法（须为 64 位小写十六进制字符串）：{sha!r}")
+    if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+        errors.append(f"file_size_bytes 格式非法（须为非负整数且非 bool）：{size!r}")
+    return errors
+
+
+def verify_source_identity(
+    data: TranscriptResult | dict[str, Any],
+    video_path: str | Path,
+    *,
+    chunk_size: int = _HASH_CHUNK_BYTES,
+) -> SourceFileSnapshot:
+    """
+    校验磁盘输入视频与转录记录中的素材身份指纹（大小快速短路 + SHA-256 全量核对）。
+
+    参数:
+        - data: TranscriptResult 对象或其反序列化字典。
+        - video_path: 实际待分析的输入视频文件路径。
+        - chunk_size: 流式哈希读取分块字节数，默认 1 MiB。
+
+    功能:
+        - 先执行零 I/O 字段格式校验（失败抛 TranscriptUnusableError）。
+        - 通过 os.stat 比对 file_size_bytes，不符时立即短路拒绝（跳过全文件哈希）。
+        - 大小一致后再流式计算 SHA-256 并检测并发修改（读失败/并发修改抛 InputMediaError；
+          哈希不匹配抛 TranscriptUnusableError）。
+        - 返回校验通过的 SourceFileSnapshot 供下游复用做后置并发修改复核。
+    """
+    payload = data.to_dict() if isinstance(data, TranscriptResult) else data
+    if not isinstance(payload, dict):
+        raise TranscriptUnusableError("转录结果顶层结构无效，必须为 JSON 对象。")
+
+    id_errors = validate_source_identity_fields(payload.get("source"))
+    if id_errors:
+        raise TranscriptUnusableError("转录素材身份校验失败：" + "；".join(id_errors))
+
+    src = payload["source"]
+    expected_sha: str = src["source_file_sha256"]
+    expected_size: int = src["file_size_bytes"]
+
+    try:
+        resolved = Path(video_path).expanduser().resolve()
+        st_path = os.stat(resolved)
+    except FileNotFoundError as exc:
+        raise InputMediaError(f"输入文件不存在：{video_path}") from exc
+    except PermissionError as exc:
+        raise InputMediaError(f"无权限读取输入文件：{video_path}") from exc
+    except (OSError, RuntimeError) as exc:
+        raise InputMediaError(f"无法访问输入文件：{video_path}（{exc}）") from exc
+
+    if not stat.S_ISREG(st_path.st_mode):
+        raise InputMediaError(f"输入路径不是普通文件：{resolved}")
+
+    if st_path.st_size != expected_size:
+        raise TranscriptUnusableError(
+            "输入视频文件大小与转录记录不一致（已快速短路跳过 SHA-256）："
+            f"transcript={expected_size} 字节，actual={st_path.st_size} 字节；请重新执行转录。"
+        )
+
+    snapshot = snapshot_source_file(resolved, chunk_size=chunk_size)
+    if snapshot.file_size_bytes != expected_size:
+        raise TranscriptUnusableError(
+            "输入视频文件大小与转录记录不一致："
+            f"transcript={expected_size} 字节，actual={snapshot.file_size_bytes} 字节；"
+            "请重新执行转录。"
+        )
+    if snapshot.sha256 != expected_sha:
+        raise TranscriptUnusableError(
+            "输入视频内容 SHA-256 与转录记录不一致（可能已替换或修改）："
+            f"transcript={expected_sha}，actual={snapshot.sha256}；请重新执行转录。"
+        )
+    return snapshot
 
 
 def require_mappable_transcript(data: TranscriptResult | dict[str, Any]) -> None:
@@ -793,18 +1042,19 @@ def require_mappable_transcript(data: TranscriptResult | dict[str, Any]) -> None
 
 def require_usable_transcript(data: TranscriptResult | dict[str, Any]) -> None:
     """
-    综合校验转录结果是否可安全用于下游自动剪辑（映射 + ASR 时间戳 + 覆盖审计）。
+    综合校验转录结果是否可安全用于下游自动剪辑（身份字段 + 映射 + ASR 时间戳 + 覆盖审计）。
 
     参数:
         - data: TranscriptResult 对象或其反序列化字典。
 
     功能:
-        - 分别检查 time_mapping.mappable、usability.asr_timestamps_usable、
-          coverage 完整性标记与 usability.usable_for_auto_cut。
-        - 旧版缺少 coverage 字段（或为 null / 结构错误 / 完整性标记不满足）的 JSON
+        - 零磁盘 I/O 门禁：不替代对磁盘原片的 SHA-256 核验
+          （下游须同时调用 verify_source_identity）。
+        - 历史 schema 1.0 缺少 source_file_sha256 / file_size_bytes 或缺少 coverage 的 JSON
           仍可读取、展示和人工检查，但会被拒绝用于自动剪辑并提示重新执行转录。
     """
     payload = data.to_dict() if isinstance(data, TranscriptResult) else data
+    identity_errors = validate_source_identity_fields(payload.get("source"))
     tm = payload.get("time_mapping") or {}
     usability = payload.get("usability") or {}
     coverage = payload.get("coverage")
@@ -844,10 +1094,11 @@ def require_usable_transcript(data: TranscriptResult | dict[str, Any]) -> None:
             )
 
     cov_ok = cov_error is None
-    if tm_ok and asr_ok and cov_ok and usability.get("usable_for_auto_cut") is True:
+    id_ok = not identity_errors
+    if id_ok and tm_ok and asr_ok and cov_ok and usability.get("usable_for_auto_cut") is True:
         return
 
-    problems: list[str] = []
+    problems: list[str] = list(identity_errors)
     if not tm_ok:
         problems.append(
             f"时间映射不可靠（{tm.get('status', 'unmapped_unknown')}："
@@ -859,7 +1110,7 @@ def require_usable_transcript(data: TranscriptResult | dict[str, Any]) -> None:
         problems.append(f"ASR 时间戳不可靠（{detail}）")
     if cov_error is not None:
         problems.append(cov_error)
-    if tm_ok and asr_ok and cov_ok and usability.get("usable_for_auto_cut") is not True:
+    if id_ok and tm_ok and asr_ok and cov_ok and usability.get("usable_for_auto_cut") is not True:
         problems.append(f"综合状态标记不可用（status={usability.get('status')}）")
 
     raise TranscriptUnusableError("转录结果不可安全用于自动剪辑：" + "；".join(problems))
