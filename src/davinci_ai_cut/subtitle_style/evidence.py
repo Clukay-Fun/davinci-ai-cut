@@ -114,6 +114,12 @@ def compare(a, b, plan, frames, *, revision=False):
                     halo = (max(0, x0 - 3), max(0, y0 - 3), min(W, x1 + 3), min(H, y1 + 3))
                     maximum = max(maximum, sum(frame.translate(ABOVE)) - _count(frame, halo))
             elif revision or not any(m["start"] < f < m["end"] - 1 for m in plan.get("moves", ())):
+                if not revision and any(
+                    m["kind"] == "dip" and m["start"] <= f < m["end"]
+                    for m in plan.get("motion", ())
+                ):
+                    # The paired dip has its own direction and strength check.
+                    continue
                 changed = sum(frame.translate(ABOVE))
                 if not revision and any(c["start"] <= f < c["end"] for c in plan.get("cards", ())):
                     changed -= _count(frame, (0, 0, W, H // 4))

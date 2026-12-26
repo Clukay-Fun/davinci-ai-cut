@@ -328,6 +328,12 @@ if args[1] == "call" {
     program = program.replacingOccurrences(
       of: "--@cards", with: try String(contentsOf: file, encoding: .utf8))
   }
+  if q["motion"] != nil {
+    let file = src.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(
+      "motion_effects/native.lua")
+    program = program.replacingOccurrences(
+      of: "--@motion", with: try String(contentsOf: file, encoding: .utf8))
+  }
   if q["colors"] != nil {
     let file = src.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(
       "color_grade/native.lua")
