@@ -37,7 +37,7 @@ def decode(request, line):
 
 def invoke(action, project, request=None):
     require(
-        action in ("create", "call", "probe", "next", "recover", "launch", "assess"),
+        action in ("create", "call", "probe", "next", "recover", "launch", "assess", "reveal"),
         "未授权的界面动作",
     )
     try:

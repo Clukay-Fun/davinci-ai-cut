@@ -60,7 +60,8 @@ BRIEF = """自行导演一版以当期内容为依据的竖屏精剪。结合本
 第一格开始按 source_frames 对应原片。下发的 cues 以剪后毫秒计，段号从 0 开始。
 style 的字体从 Source Han Sans SC、Source Han Serif SC 中选，字重 Regular、Bold、Medium。
 size 以 Fusion 为准，单个汉字估宽为 0.56 × size × 1080 像素，请从 0.086 至 0.127 间选。
-y 为从下向上的中心比例。focus 每句最多一个完整原词且不跨行，不拆数字、否定或单位。
+y 为从下向上的中心比例。按下发的 safe_box（左上原点）留足双行、强调及阴影余量，\
+竖屏建议 0.28–0.31。focus 每句最多一个完整原词且不跨行，不拆数字、否定或单位。
 animated 为需逐字显示的句子编号数组。争议句一律静态无强调。色值写 #RRGGBB。
 grades 仅给需要调整的段落，斜率、偏移、幂均按 RGB 顺序。图层和动作可空。
 first、last 为同一保留段内含首尾的字幕编号。构图动作之间不重叠，ramp 为单边帧数。
@@ -77,6 +78,25 @@ def spread(values, n):
     if len(values) <= n:
         return values
     return [values[round(i * (len(values) - 1) / max(1, n - 1))] for i in range(n)]
+
+
+def safe_box(tm):
+    from davinci_ai_cut.video_review.captions import safe_area
+
+    return list(safe_area(tm.source["display_width"], tm.source["display_height"]))
+
+
+def check_lower_margin(operations, tm):
+    # Fusion coordinates grow upward. Budget half the glyph plus a shadow margin.
+    # Vision on the actual export remains authoritative for measured safe-area warnings.
+    aspect = tm.source["display_width"] / tm.source["display_height"]
+    bottom = 1 - safe_box(tm)[3]
+    for cue in operations:
+        for layer in cue["layers"]:
+            lower = layer["y"] - 0.4 * layer["size"] * aspect * layer["zoom"]
+            require(
+                lower >= bottom + 0.006, f"字幕 {cue['cue']} 预计越过下安全线，请提高 y 或缩小强调"
+            )
 
 
 def material(bundle, tm, config):
@@ -104,6 +124,7 @@ def material(bundle, tm, config):
         transcript=load(Path(bundle["transcript"]))["text"],
         fps=str(tm.fps),
         segments=segments(tm),
+        safe_box=safe_box(tm),
         source_frames=samples,
         measurements=[
             dict(segment=s["segment"], mid=s["samples"][len(s["samples"]) // 2]) for s in shots
@@ -133,6 +154,7 @@ def translate(answer, bundle, tm, config):
     grades = [g for g in answer["grades"] if any(g[k] != v for k, v in NEUTRAL.items())]
     intent["grades"] = grades
     ops = design(bundle, tm, "check", "check", answer["style"])["operations"]
+    check_lower_margin(ops, tm)
     cues = {c["cue"]: c for c in ops}
     for highlight in intent["style"]["focus"]:
         require(

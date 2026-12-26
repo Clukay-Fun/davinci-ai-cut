@@ -11,7 +11,7 @@ from .plan import _check
 
 PATCH = fields(
     target=string(r"[a-z0-9-]{1,64}"),
-    action=string("keep|static|plain|size|accent|ink|scale|mix|strength|saturation"),
+    action=string("keep|static|plain|size|accent|ink|trim|scale|mix|strength|saturation"),
     value=number(0, 2),
     color=string("#[A-Fa-f0-9]{6}"),
     reason=string(),
@@ -19,7 +19,8 @@ PATCH = fields(
 GUIDE = """你是修订导演。先对照首版意图和独立审片意见。只处理有明确画面证据的一个对象。
 target 必须是 findings 中的 id。按时段不改原文、剪口、口播或其他图层。技术与审美均可。
 cue 支持字号 size（0.086 至 0.127）、去逐字 static、去强调 plain、改已有强调色 accent。
-card 可调文字色 ink，需高反差。push 调 scale，portrait 调 mix，motion 调 strength，
+card 可调文字色 ink，需高反差。仅在有 trim_to 选项时可用 trim 移除图卡尾段，
+不改字幕或剪口。结合原来意图与画面决定是否保留。push 调 scale，portrait 调 mix，motion 调 strength，
 grade 调 saturation。value 填新数值，色值填 color。无充分理由或不能安全修订时 action 与
 target 均为 keep，不用的 value 填 0，color 填 #FFFFFF。用 #RRGGBB 给色值，说明原因和预期。"""
 
@@ -30,6 +31,36 @@ def objects(plan):
         for group in ("operations", "moves", "portrait", "cards", "motion", "colors")
         for v in plan.get(group, [])
     }
+
+
+def trim_to(plan, target, findings):
+    """Offer only the preceding cue's end, without retiming linked animations."""
+    key = target["id"]
+    if not key.startswith("card-") or target["kind"] == "image":
+        return None
+    if any(key in motion["depends_on"] for motion in plan.get("motion", [])):
+        return None
+    item = plan["intent"]["cards"][target["index"]]
+    covered = [
+        c
+        for c in plan["operations"]
+        if item["first"] <= c["cue"] <= item["last"] and c["segment"] == target["segment"]
+    ]
+    if len(covered) < 2 or covered[-1]["end"] != target["end"]:
+        return None
+    previous, last = covered[-2:]
+    if (
+        previous["review"]
+        or last["review"]
+        or not any(
+            f["id"] == key
+            and f["confidence"] >= 0.65
+            and last["start"] <= f["frame"] < target["end"]
+            for f in findings
+        )
+    ):
+        return None
+    return dict(last=previous["cue"], end=previous["end"])
 
 
 def apply(plan, patch, findings):
@@ -68,11 +99,17 @@ def apply(plan, patch, findings):
             )
             intent.setdefault("accents", {})[str(cue)] = patch["color"]
     elif key.startswith("card-"):
-        require(action == "ink", "图卡仅能调字色")
         item = intent["cards"][target["index"]]
-        item["ink"] = patch["color"]
-        a, b = sorted((luminance(item["ink"]), luminance(item["paper"])))
-        require((b + 0.05) / (a + 0.05) >= 4.5, "图卡文字对比度不足")
+        if action == "trim":
+            trim = trim_to(plan, target, findings)
+            require(trim and value == 0, "缺少可安全移除的图卡尾段")
+            item["last"] = trim["last"]
+            ranges = [[trim["end"], target["end"]]]
+        else:
+            require(action == "ink", "图卡动作不支持")
+            item["ink"] = patch["color"]
+            a, b = sorted((luminance(item["ink"]), luminance(item["paper"])))
+            require((b + 0.05) / (a + 0.05) >= 4.5, "图卡文字对比度不足")
     elif key.startswith("motion-"):
         require(action == "strength", "动效仅允许调强度")
         prefix = key.rsplit("-", 1)[0] + "-"
@@ -100,11 +137,18 @@ def apply(plan, patch, findings):
 def propose(path, plan, report, bundle, tm):
     from .sequence import compose
 
+    original = objects(plan)
+    options = deepcopy(report["objects"])
+    for key in {f["id"] for f in report["findings"]}:
+        obj = original[key]
+        options[key]["intent"] = obj.get("reason", plan["style"]["reason"])
+        if trim := trim_to(plan, obj, report["findings"]):
+            options[key]["trim_to"] = trim
     data = dict(
         version=report["version"],
         findings=report["findings"],
         purpose=plan["style"]["reason"],
-        options=report["objects"],
+        options=options,
         coverage={k: v.get("checked_cues") for k, v in report.get("coverage", {}).items()},
     )
     patch = ask(
@@ -117,13 +161,23 @@ def propose(path, plan, report, bundle, tm):
     )
     decision = apply(plan, patch, report["findings"])
     if decision:
+        from .director import check_lower_margin
+
         check = compose(
             bundle, tm, plan["run_id"], plan["baseline"], decision["intent"], plan["tracks"]
         )
+        if patch["action"] == "size":
+            check_lower_margin([objects(check)[patch["target"]]], tm)
         require(
             objects(check).keys() == objects(plan).keys() and check["skipped"] == plan["skipped"],
             "局部修订引发其他图层丢失",
         )
+        if patch["action"] == "trim":
+            expected = original[patch["target"]] | dict(end=decision["ranges"][0][0])
+            require(
+                objects(check) == original | {patch["target"]: expected},
+                "缩短图卡影响其他对象",
+            )
     return decision
 
 

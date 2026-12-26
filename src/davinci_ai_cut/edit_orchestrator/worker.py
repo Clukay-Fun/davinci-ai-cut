@@ -155,6 +155,20 @@ def environment(root, path, previous, s):
     previous = predecessor(root, previous)
     with writer():
         view = bridge.invoke("assess", name)
+        if view == "console" and s["phase"] == "prepare" and s.get("import_receipt"):
+            # Resolve may hide just the editor after a focus change during import.
+            # One attempt per confirmed receipt, with no GUI action on stale state.
+            require(s == current(path), "工程现场记录已改变")
+            q = driver.request_for(path, s, *driver.context(path, s))
+            receipt = driver.pending_import(q, s)
+            nonce = receipt["request"]
+            if any(load(p).get("reveal_request") == nonce for p in events(root)):
+                raise bridge.Waiting("等待恢复任务主窗口")
+            record(root, "reveal", cut=path.name, reveal_request=nonce)
+            data = dict(project=name, request=nonce, uid=q["uid"])
+            if bridge.invoke("reveal", name, data) != "revealed":
+                raise bridge.Waiting("恢复任务主窗口未确认")
+            view = bridge.invoke("assess", name)
         if view == "report" and s.get("receipts"):
             require(bridge.invoke("recover", name) == "dismissed", "无法确认崩溃报告已关闭")
             view = "absent"

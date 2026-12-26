@@ -161,6 +161,10 @@ if args[1] == "assess" {
     print("report")
   } else if visible.count == 1 && title(visible[0]) == "项目管理器" && editors.isEmpty {
     print("manager")
+  } else if visible.count == 1 && title(visible[0]).isEmpty && editors.isEmpty
+    && children(visible[0]).filter({ role($0) == "AXTextArea" }).count == 2
+  {
+    print("console")
   } else if editors.count == 1 {
     let controls = children(editors[0])
     if controls.contains(where: { role($0) == "AXButton" && title($0) == project }) {
@@ -173,7 +177,8 @@ if args[1] == "assess" {
   }
   exit(0)
 }
-if !app.isActive {
+func foreground() {
+  guard !app.isActive else { return }
   guard let session = CGSessionCopyCurrentDictionary() as? [String: Any],
     session["CGSSessionScreenIsLocked"] as? Bool != true,
     session["kCGSSessionOnConsoleKey"] as? Bool != false,
@@ -182,10 +187,61 @@ if !app.isActive {
   let focus = Process()
   focus.executableURL = URL(fileURLWithPath: "/usr/bin/open")
   focus.arguments = ["-b", "com.blackmagic-design.DaVinciResolve"]
-  try focus.run()
+  do { try focus.run() } catch { stop("cannot activate Resolve") }
   focus.waitUntilExit()
   usleep(600000)
 }
+if args[1] == "reveal" {
+  // The main Qt editor can be minimized while its console stays on screen.
+  // Only dismiss an empty console with this task's last confirmed import receipt.
+  let data = FileHandle.standardInput.readDataToEndOfFile()
+  guard app.bundleURL?.path == "/Applications/DaVinci Resolve/DaVinci Resolve.app",
+    let verified = try JSONSerialization.jsonObject(with: data) as? [String: String],
+    verified["project"] == project, let nonce = verified["request"],
+    nonce.range(of: "^[a-f0-9]{32}$", options: .regularExpression) != nil,
+    let uid = verified["uid"], UUID(uuidString: uid) != nil,
+    value(ax, "AXMainWindow") == nil
+  else { stop("unverified minimized editor") }
+  let console = unique(windows(), "unexpected windows")
+  let fields = children(console).filter { role($0) == "AXTextArea" }
+  guard title(console).isEmpty, fields.count == 2, content(fields[0]).isEmpty,
+    let focused = value(ax, "AXFocusedWindow"), CFEqual(focused, console),
+    let last = content(fields[1]).split(separator: "\n").last,
+    last.hasPrefix("DAC2/" + nonce + "/"), last.hasSuffix("/END"),
+    let close = value(console, "AXCloseButton")
+  else { stop("unconfirmed task console") }
+  let fieldsRead = last.dropLast(4).split(separator: "/").last?.split(separator: ";") ?? []
+  for (key, expected) in [
+    "project": uid, "run": String(project.dropFirst(4)), "status": "ok", "step": "prepare",
+  ] {
+    let hex = expected.utf8.map { String(format: "%02x", $0) }.joined()
+    guard fieldsRead.contains(where: { $0.lowercased() == key + "=" + hex }) else {
+      stop("console receipt mismatch")
+    }
+  }
+  foreground()
+  checkedSession()
+  let visible = windows()
+  guard visible.count == 1, CFEqual(visible[0], console),
+    let stillFocused = value(ax, "AXFocusedWindow"), CFEqual(stillFocused, console),
+    content(fields[0]).isEmpty, content(fields[1]).split(separator: "\n").last == last
+  else { stop("task console changed") }
+  press(close as! AXUIElement)
+  usleep(450000)
+  checkedSession()
+  if windows().isEmpty {
+    let focus = Process()
+    focus.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+    focus.arguments = ["-b", "com.blackmagic-design.DaVinciResolve"]
+    try focus.run()
+    focus.waitUntilExit()
+    usleep(800000)
+  }
+  _ = target()
+  print("revealed")
+  exit(0)
+}
+foreground()
 checkedSession()
 if args[1] == "recover" {
   let report = unique(windows(), "ambiguous crash state")

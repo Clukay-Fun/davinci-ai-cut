@@ -96,7 +96,7 @@ def test_supervisor_budget_survives_restart(tmp_path, monkeypatch):
     assert worker.launch(root)["state"] == "stopped"
 
 
-@pytest.mark.parametrize("view", ["other", "locked", "report", "unknown"])
+@pytest.mark.parametrize("view", ["other", "locked", "report", "unknown", "console"])
 def test_no_action_on_unrelated_or_uncertain_state(tmp_path, monkeypatch, view):
     monkeypatch.setenv("HOME", str(tmp_path))
     calls = []
@@ -111,6 +111,113 @@ def test_no_action_on_unrelated_or_uncertain_state(tmp_path, monkeypatch, view):
     with pytest.raises(bridge.Waiting):
         worker.environment(tmp_path, tmp_path, None, dict(phase="bind", project="DAC_" + "0" * 32))
     assert calls == ["assess"]
+
+
+def test_console_recovery_and_confirmation_never_repeat_import(tmp_path, bundle, monkeypatch):
+    from davinci_ai_cut.edit_orchestrator import driver, store
+
+    root = tmp_path / "job"
+    worker.initialize(root, dict(retries=1))
+    path = root / "cut-0-0"
+    store.submit(bundle, path)
+    requests = []
+
+    def send(q):
+        requests.append(q["step"])
+        r = {k: str(q[k]) for k in bridge.KEYS} | dict(
+            status="ok", project="uid", library="local", folder=""
+        )
+        if q["step"] == "bind":
+            return r
+        if q["step"] == "confirmImport":
+            if requests.count("confirmImport") == 1:
+                raise bridge.Waiting("window hidden")
+            assert q["timeline"] == "parent" and q["origin"] == 108000
+        return r | dict(
+            timeline="parent",
+            origin="108000",
+            objects=",".join(f"clip{i},source" for i in range(2 * len(q["spans"]))),
+            target=f"clip{q['index'] - 1}",
+            frames=str(q["spans"][-1][1]),
+            enabled="true",
+            saturation="1",
+            balance="neutral",
+        )
+
+    driver.advance(path, send)
+    state = driver.advance(path, send)
+    assert state["status"] == "waiting"
+    imported = state["import_receipt"]
+    calls = []
+
+    def gui(action, project, info=None):
+        calls.append(action)
+        assert project == state["project"]
+        if action == "reveal":
+            assert info == dict(project=project, uid="uid", request=imported["request"])
+            return "revealed"
+        return "target" if len(calls) == 3 else "console"
+
+    monkeypatch.setattr(bridge, "invoke", gui)
+    worker.environment(root, path, None, state)
+    assert calls == ["assess", "reveal", "assess"]
+    with pytest.raises(bridge.Waiting):
+        worker.environment(root, path, None, state)
+    assert calls.count("reveal") == 1
+    q = driver.request_for(path, state, *driver.context(path, state))
+    with pytest.raises(ValueError, match="工程"):
+        driver.pending_import(q, state | dict(import_receipt=imported | dict(project="other")))
+    done = driver.advance(path, send)
+    assert done["phase"] == "before"
+    assert done["receipts"]["prepare"]["request"] == imported["request"]
+    assert requests == ["bind", "prepare", "confirmImport", "confirmImport"]
+
+
+def test_repair_director_receives_object_intent_without_changing_blind_report(
+    tmp_path, monkeypatch
+):
+    card = dict(id="card-0", index=0, kind="note", segment=0, start=1, end=40, reason="上下两问")
+    plan = dict(
+        style=dict(reason="字幕意图"),
+        cards=[card],
+        operations=[],
+        intent=dict(cards=[dict(first=1, last=1)]),
+    )
+    report = dict(version="v", frames=[23], objects={"card-0": {}}, findings=[dict(id="card-0")])
+
+    def decide(path, role, guide, data, schema, samples):
+        assert data["options"]["card-0"] == {"intent": "上下两问"}
+        return dict(action="keep", target="keep", color="#FFFFFF", value=0, reason="保留对比")
+
+    monkeypatch.setattr(revision, "ask", decide)
+    assert revision.propose(tmp_path, plan, report, {}, None) is None
+    assert report["objects"] == {"card-0": {}}
+
+
+def test_card_tail_requires_last_cue_evidence_and_cannot_retime_other_layers():
+    card = dict(id="card-0", index=0, kind="note", segment=1, start=5, end=90)
+    cues = [
+        dict(id="cue-3", segment=1, start=5, end=52, cue=3, review=False),
+        dict(id="cue-4", segment=1, start=58, end=90, cue=4, review=False),
+    ]
+    plan = dict(intent=dict(style={}, cards=[dict(first=3, last=4)]), cards=[card], operations=cues)
+    finding = dict(id="card-0", confidence=0.9, frame=60)
+    patch = dict(
+        action="trim", target="card-0", color="#FFFFFF", value=0, reason="前句提示持续过长"
+    )
+    result = revision.apply(plan, patch, [finding])
+    assert result["intent"]["cards"] == [dict(first=3, last=3)]
+    assert result["ranges"] == [[52, 90]] and plan["intent"]["cards"][0]["last"] == 4
+    for change in (dict(frame=50), dict(frame=90), dict(confidence=0.3)):
+        with pytest.raises(ValueError):
+            revision.apply(plan, patch, [finding | change])
+    for change in (
+        dict(motion=[dict(id="motion-0-0", depends_on=["card-0"])]),
+        dict(cards=[card | dict(kind="image")]),
+        dict(operations=[cues[0], cues[1] | dict(review=True)]),
+    ):
+        with pytest.raises(ValueError):
+            revision.apply(plan | change, patch, [finding])
 
 
 def test_patch_is_local_and_evidence_bound():
@@ -252,6 +359,20 @@ def test_automatic_script_rejects_unreadable_scale_and_model_paths():
         _check(0.048, STYLE_REQUEST["properties"]["size"])
     with pytest.raises(ValueError):
         _check({"path": "/Users/private", "action": "shell"}, revision.PATCH)
+
+
+def test_director_checks_bottom_line_zoom_against_v1_reference():
+    from davinci_ai_cut.edit_orchestrator.director import check_lower_margin
+
+    tm = SimpleNamespace(source={"display_width": 1080, "display_height": 1920})
+    layer = dict(y=0.25, size=0.103, zoom=1)
+    cue = dict(cue=1, layers=[layer])
+    check_lower_margin([cue], tm)
+    cue["layers"].append(dict(layer, y=0.24, zoom=1.18))
+    with pytest.raises(ValueError, match="下安全线"):
+        check_lower_margin([cue], tm)
+    with pytest.raises(ValueError, match="字幕 1"):
+        check_lower_margin([dict(cue=1, layers=[dict(layer, y=0.175)])], tm)
 
 
 def test_there_is_no_calibration_channel_for_background_tasks():

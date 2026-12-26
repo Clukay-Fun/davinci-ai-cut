@@ -157,7 +157,8 @@ def finish(root, first, bundle, tm, selection, limit, execute, record):
             history.append(dict(version=version, action="retain", reason=str(e)))
             break
         if not decision:
-            history.append(dict(version=version, action="keep"))
+            reason = load(cut / "revision.json")["response"]["result"]["reason"]
+            history.append(dict(version=version, action="keep", cut=cut.name, reason=reason))
             break
         record(root, "render_revision", version=version)
         try:

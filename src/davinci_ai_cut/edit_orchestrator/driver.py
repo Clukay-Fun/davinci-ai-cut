@@ -340,6 +340,14 @@ def record_intervention(folder, action, reason):
         return s
 
 
+def pending_import(q, state):
+    """An acknowledged import can only be confirmed, never issued a second time."""
+    receipt = state["import_receipt"]
+    require(q["step"] == "prepare" and "prepare" not in state["receipts"], "导入阶段冲突")
+    check_receipt(q | dict(request=receipt["request"]), receipt)
+    return receipt.copy()
+
+
 def advance(folder, send=bridge.call):
     with writer():
         state = current(folder)
@@ -390,19 +398,22 @@ def advance(folder, send=bridge.call):
                 context(folder, state)
                 save(folder, state, "checked_preview", preview=evidence)
             q = request_for(folder, state, *ctx)
-            save(folder, state, "intent", status="inflight", request=q["request"], error="")
-            response = send(q)
-            if (
-                response.get("error") == "poll_active_job"
-                and state.get("job")
-                and state["job"] == response.get("job")
-                and step in RENDERS
-            ):
-                save(folder, state, "poll", status="rendering")
-                return state
-            if response.get("error") == "busy":
-                raise bridge.Waiting("Resolve 正在渲染")
-            check_receipt(q, response)
+            if step == "prepare" and "import_receipt" in state:
+                response = pending_import(q, state)
+            else:
+                save(folder, state, "intent", status="inflight", request=q["request"], error="")
+                response = send(q)
+                if (
+                    response.get("error") == "poll_active_job"
+                    and state.get("job")
+                    and state["job"] == response.get("job")
+                    and step in RENDERS
+                ):
+                    save(folder, state, "poll", status="rendering")
+                    return state
+                if response.get("error") == "busy":
+                    raise bridge.Waiting("Resolve 正在渲染")
+                check_receipt(q, response)
             if step == "prepare":
                 # The media importer can settle after SaveProject returns. Only repeat
                 # the save within this same locked import, rechecking all identities.
@@ -414,7 +425,15 @@ def advance(folder, send=bridge.call):
                     objects=response["objects"],
                     balance=response["balance"],
                 )
-                save(folder, state, "imported", import_receipt=response, request=follow["request"])
+                save(
+                    folder,
+                    state,
+                    "imported",
+                    status="inflight",
+                    import_receipt=response,
+                    request=follow["request"],
+                    error="",
+                )
                 result = send(follow)
                 check_receipt(follow, result)
                 response["confirmed"] = result["request"]
