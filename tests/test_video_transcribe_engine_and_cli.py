@@ -553,8 +553,14 @@ def test_t09_coverage_audit_failure_and_legacy_compat(
     assert payload["coverage"]["nonzero_coverage_complete"] is False
     assert payload["usability"]["status"] == "unusable_incomplete_coverage"
 
-    # F01：旧版缺少 coverage、coverage=null、结构错误或标记不一致时，必须拒绝自动剪辑准入
+    # F01 + 阶段 3C：旧版缺少身份字段或缺少 coverage 时，必须拒绝自动剪辑准入
+    valid_source: dict[str, Any] = {
+        "source_file_sha256": "a" * 64,
+        "file_size_bytes": 1234,
+    }
     base_legacy: dict[str, Any] = {
+        "schema_version": "1.1",
+        "source": valid_source,
         "time_mapping": {"mappable": True},
         "usability": {
             "status": "usable",
@@ -600,7 +606,7 @@ def test_t09_coverage_audit_failure_and_legacy_compat(
         with pytest.raises(TranscriptUnusableError, match="音频覆盖审计未通过"):
             require_usable_transcript({**base_legacy, "coverage": bad_cov})
 
-    # 完整合规 coverage 应正常通过
+    # 完整合规 coverage 应正常通过；但缺失身份字段的旧版 schema 1.0 必须拒绝
     valid_cov = {
         "input_coverage_complete": True,
         "ownership_coverage_complete": True,
@@ -609,6 +615,23 @@ def test_t09_coverage_audit_failure_and_legacy_compat(
         "ownership_mismatch_nonzero_sample_count": 0,
     }
     require_usable_transcript({**base_legacy, "coverage": valid_cov})
+    with pytest.raises(TranscriptUnusableError, match="schema_version"):
+        require_usable_transcript(
+            {
+                "time_mapping": base_legacy["time_mapping"],
+                "usability": base_legacy["usability"],
+                "coverage": valid_cov,
+            }
+        )
+    with pytest.raises(TranscriptUnusableError, match="schema_version"):
+        require_usable_transcript(
+            {
+                "source": {"path": "legacy.mp4"},
+                "time_mapping": base_legacy["time_mapping"],
+                "usability": base_legacy["usability"],
+                "coverage": valid_cov,
+            }
+        )
 
 
 def test_cli_exit_codes_pure_audio_and_no_probe_json(
@@ -686,6 +709,33 @@ def test_cli_exit_codes_pure_audio_and_no_probe_json(
     data = json.loads(out_json.read_text(encoding="utf-8"))
     assert data["usability"]["usable_for_auto_cut"] is False
     assert data["tokens"][0]["native_timestamp_raw"] == "Infinity"
+
+
+def test_transcribe_video_final_snapshot_recheck_rejects_asr_time_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3D-002：ASR 完成后源文件变化必须被最终快照复核拒绝。"""
+    video = tmp_path / "snapshot_final_check.mkv"
+    _gen_tone_video(video, duration=0.8, freq=440, amp=0.5)
+    model_dir = _make_fake_model_dir(tmp_path)
+    calls = 0
+
+    def _fail_on_final(_snapshot: Any, _path: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise InputMediaError("模拟 ASR 期间源文件修改，最终快照复核失败")
+
+    monkeypatch.setattr(transcribe_mod, "verify_source_snapshot_unchanged", _fail_on_final)
+    with pytest.raises(InputMediaError, match="最终快照复核"):
+        transcribe_video(
+            video,
+            config=TranscribeConfig(model_dir=str(model_dir)),
+            recognizer_factory=lambda _p, _c: _FakeRecognizer(
+                [_FakeResult("你", ["你"], [0.1], [])]
+            ),
+        )
+    assert calls == 2
 
 
 @pytest.mark.skipif(

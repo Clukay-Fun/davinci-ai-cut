@@ -45,6 +45,8 @@ from davinci_ai_cut.video_transcribe.models import (
     UsabilityStatus,
     format_optional_fraction,
     sample_index_to_fraction,
+    snapshot_source_file,
+    verify_source_snapshot_unchanged,
 )
 from davinci_ai_cut.video_transcribe.speech_regions import (
     assign_tokens_with_ownership,
@@ -150,14 +152,19 @@ def transcribe_video(
     cfg = config or TranscribeConfig()
     cfg.validate()
 
-    path = Path(input_path).expanduser().resolve()
+    try:
+        path = Path(input_path).expanduser().resolve()
+    except (OSError, RuntimeError) as exc:
+        raise InputMediaError(f"无法解析输入文件路径：{input_path}（{exc}）") from exc
     if not path.exists():
         raise InputMediaError(f"输入文件不存在：{path}")
     if not path.is_file():
         raise InputMediaError(f"输入路径不是文件：{path}")
 
-    # 校验模型目录必须先于耗时提取（避免全静音或无音轨时才报错，或无效模型路径蒙混通过）
+    # 校验模型目录必须先于耗时哈希与提取（避免缺少模型时白读大文件）
     model_dir, model_hashes = resolve_and_validate_model_dir(cfg.model_dir)
+    # 阶段 3C 素材身份快照：处理前采集 SHA-256 与字节大小，并在读取完成后复核并发修改
+    source_snapshot = snapshot_source_file(path)
 
     # 约束 C03：直接调用 video_probe 实时探测，不复用外部过期 JSON
     # 转写阶段仅需流索引与起始时间，关闭视频包级深度 VFR 扫描以降低不必要开销
@@ -200,6 +207,9 @@ def transcribe_video(
         )
         sr, ch, sw, sample_count, wav_duration = inspect_and_validate_wav(tmp_wav)
         samples, _ = read_wav_pcm16_float32(tmp_wav)
+
+    # 所有源视频读取阶段结束后，轻量复核源文件未被修改或替换
+    verify_source_snapshot_unchanged(source_snapshot, path)
 
     time_mapping, extracted_origin, tail_diff, tail_note = evaluate_time_mapping(
         video_start_time=video_start_frac,
@@ -387,6 +397,8 @@ def transcribe_video(
 
     config_snapshot = {k: v for k, v in asdict(cfg).items() if k != "model_dir"}
 
+    # 最终输出前再次复核，覆盖声学分析和 ASR 期间的普通并发修改/替换。
+    verify_source_snapshot_unchanged(source_snapshot, path)
     return TranscriptResult(
         schema_version=SCHEMA_VERSION,
         source=SourceInfo(
@@ -399,6 +411,8 @@ def transcribe_video(
             audio_start_time=meta.audio_start_time,
             audio_sample_rate=meta.audio_sample_rate,
             audio_channels=meta.audio_channels,
+            source_file_sha256=source_snapshot.sha256,
+            file_size_bytes=source_snapshot.file_size_bytes,
         ),
         engine=engine.to_engine_info(),
         audio=AudioInfo(
