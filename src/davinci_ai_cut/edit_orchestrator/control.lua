@@ -292,6 +292,19 @@ local function run()
     end
     local item=snapshot(t)
     stamp(t,q.step=="duplicate" or q.step=="materialize")
+    if q.visualOff then
+        local allowed={noLight="light",noTone="tone",noSoften="soften",noGrade="grade",checkOn="none"}
+        check(q.verifyText and q.filename==q.step and allowed[q.step]==q.visualOff and q.enabled==(q.visualOff~="grade"),"probe_mode")
+        if not q.job then
+            q.preflight=true
+            captions(t)
+            if q.colors then colors(t) end
+            if q.headline then headline(p,t,false) end
+            if q.images then images(p,t) end
+            q.preflight=false
+        end
+        out.visualOff=q.visualOff
+    end
     if not q.colors then grade(item) end
     if q.captions then captions(t) end
     if q.colors then colors(t) end
@@ -305,6 +318,9 @@ local function run()
         check(q.sound and out.attenuated and pm:SaveProject(),"save_attenuation")
     elseif q.step=="mix" or q.step=="duplicate" or q.step=="materialize" or q.step=="apply" or q.step=="bypass" or q.step=="confirmImport" then
         check(pm:SaveProject(),"save")
+    elseif q.visualOff then
+        if not q.job then check(pm:SaveProject(),"save_probe") end
+        render(p,t)
     elseif q.filename and (q.step=="before" or q.step=="after" or q.step=="mixed" or q.step=="restored") then
         render(p,t)
     elseif q.step=="backup" or q.step=="checkpoint" then

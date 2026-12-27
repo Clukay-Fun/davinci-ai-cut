@@ -272,6 +272,12 @@ def release(root, result, requirements):
     review = load(folder / "review.json")
     video = load(folder / "video-review.json")
     admitted = load(root / "admitted.json")
+    if "visual" in requirements:
+        path = root / "adaptation.json"
+        require(
+            not path.is_symlink() and digest(load(path)) == requirements["visual"]["evidence"],
+            "交付时当期测量已改变",
+        )
     if "source" in requirements["title"]:
         from .intake import title_lock
 

@@ -14,6 +14,22 @@ from .baseline import digest, fingerprint, fingerprints, load, require, stage
 from .plan import segments, validate
 from .store import current, save, writer
 
+# One variable at a time on the current, unpublished Preview. The last pass
+# restores all layers. No transitions into these phases on archived jobs.
+PROBES = dict(noLight="light", noTone="tone", noSoften="soften", noGrade="grade", checkOn="none")
+
+
+def passes(plan):
+    if "transfer" not in plan.get("intent", {}):
+        return []
+    kinds = {o["kind"] for o in plan.get("portrait", [])}
+    if plan.get("colors"):
+        kinds.add("grade")
+    return (
+        [step for step, kind in PROBES.items() if kind in kinds or kind == "none"] if kinds else []
+    )
+
+
 STEPS = (
     "bind",
     "prepare",
@@ -23,6 +39,7 @@ STEPS = (
     "apply",
     "materialize",
     "after",
+    *PROBES,
     "mix",
     "mixed",
     "backup",
@@ -32,7 +49,7 @@ STEPS = (
     "restored",
     "verify",
 )
-RENDERS = ("before", "after", "mixed", "restored")
+RENDERS = ("before", "after", "mixed", "restored", *PROBES)
 BACKUPS = ("checkpoint", "backup")
 
 
@@ -155,7 +172,8 @@ def request_for(folder, state, bundle, tm, op):
         label="DAC_" + state["run"][:12],
         enabled=step not in ("bypass", "restored"),
         reconcile=state["attempt"] > 0,
-        graded=step
+        graded=step in PROBES
+        or step
         in ("apply", "after", "mix", "mixed", "backup", "restore", "rebind", "bypass", "restored"),
     )
     if color and q["graded"]:
@@ -226,6 +244,19 @@ def request_for(folder, state, bundle, tm, op):
                             "pictures"
                         ]
             q["revised"] = step in ("bypass", "restored")
+    if step in PROBES:
+        order = ["after", *passes(op)]
+        require(step in order and state["status"] != "verified", "不允许的逐层旁路")
+        previous_step = order[order.index(step) - 1]
+        require(
+            receipts[previous_step]["render"] == "Complete" and previous_step in state["artifacts"],
+            "上一层没有成像回执",
+        )
+        q.update(
+            visualOff=PROBES[step],
+            visualFrom=PROBES.get(previous_step, "none"),
+            enabled=step != "noGrade",
+        )
     if state["status"] == "inflight":
         q["reconcile"] = True
     if step != "bind":
@@ -352,6 +383,8 @@ def check_receipt(q, r):
         )
     if q["graded"] and "colors" not in q:
         require(r.get("label") == q["label"], "调色节点标签不符")
+    if step in PROBES:
+        require(r.get("visualOff") == q["visualOff"] == PROBES[step], "逐层旁路回读不符")
     if step in RENDERS:
         require(
             r.get("job")
@@ -528,8 +561,10 @@ def advance(folder, send=bridge.call):
                     proof={**state["preview"], "reopen": "not_tested"},
                 )
                 return state
-            if step == "after" and not ctx[-1].get("sound"):
-                next_step = "backup"
+            if step == "after" or step in PROBES:
+                order = ["after", *passes(ctx[-1])]
+                pending = order[order.index(step) + 1 :]
+                next_step = pending[0] if pending else ("mix" if ctx[-1].get("sound") else "backup")
             if step == "apply" and "captions" not in q:
                 next_step = "after"
             save(

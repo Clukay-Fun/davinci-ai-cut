@@ -82,6 +82,16 @@ lines 两行依次引用同一保留段内前句与当句的简短原词，含�
 无法适配的元素在 omissions 说明具体缺口，理由须简短单行。"""
 
 
+def brief_for(data):
+    if "current_visual" not in data:
+        return BRIEF
+    return BRIEF + (
+        "\n本任务已在本机逐帧完成当期视觉适配，优先遵守以下约束。"
+        "moves、grades 和 portrait 三项一律返回空数组，实际参数由本机绑定。"
+        "按 current_visual 中的投影和限制安排其他图层，不添加替代人像或推拉效果。"
+    )
+
+
 def reference_style(answers, spec, art, cues):
     """Only caption emphasis can be selected per cue. All other style comes from the profile."""
     text = spec["parameters"]["subtitles"]
@@ -270,9 +280,16 @@ def translate(answer, bundle, tm, config, art, data, *, root=None):
             art.get("locked_title") == data.get("locked_title") == title_lock(config),
             "标题来源不符",
         )
-        intent["protocol"] = binding(load(root / "requirements.json"))
+        req = load(root / "requirements.json")
+        intent["protocol"] = binding(req)
+        if "visual" in req:
+            require(
+                not any(answer[k] for k in ("grades", "portrait", "moves")),
+                "当期实测视觉参数不能重复指定",
+            )
+            intent["transfer"] = req["visual"]["controls"]
     ops = make(bundle, tm, "check", "check", answer["style"])["operations"]
-    degraded = []
+    degraded = list(intent.get("transfer", {}).get("skipped", []))
     if profile.get("registered"):
         from davinci_ai_cut.reference_style.calibration import bind
 
@@ -324,7 +341,9 @@ def source_sample(folder, bundle, tm, data):
 def direct(folder, bundle, tm, config):
     admitted = load(folder / "admitted.json")
     require(admitted["bundle"] == bundle, "导演输入与准入不符")
-    data = material(bundle, tm, config, admitted["hashes"])
+    from .adaptation import briefing
+
+    data = briefing(folder, material(bundle, tm, config, admitted["hashes"]))
     sample = source_sample(folder, bundle, tm, data)
     from .visual import direct_art
 
@@ -343,7 +362,7 @@ def direct(folder, bundle, tm, config):
             answer = ask(
                 folder / f"director-{attempt}.json",
                 "ai-director",
-                BRIEF,
+                brief_for(data),
                 data | dict(validation_error=error),
                 REFERENCE_DIRECT,
                 [sample],
