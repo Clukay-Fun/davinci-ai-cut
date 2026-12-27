@@ -142,3 +142,31 @@ def audit(root, result, tm):
         index = index | dict(waits=index["waits"][: len(saved["waits"])])
     require(canonical(saved) == canonical(index), "执行证据不符")
     return dest
+
+
+def write_brief(root, result):
+    """Plain local handoff. Keep filenames relative and preserve detailed JSON separately."""
+    from .store import publish_text
+
+    folder = result["cut"]
+    index = load(root / "execution.json")
+    require(index["version"] == result["plan"], "交付摘要与执行版本不符")
+    lines = [
+        f"精剪交付 · {result['plan'][:12]}",
+        f"纯口播　{folder}/after.mp4",
+        f"混音版　{folder}/mixed.mp4" if result["mixed"] else "混音版　未生成",
+        f"原生工程　{folder}/backup.drp　打开 Preview 时间线",
+        f"请保留 {folder} 目录及以下关联文件",
+        *[f"  {m['relative']}" for m in index["media"]],
+        "",
+        f"画面 {result['proof']['frames']} 帧，自动检查提示 {len(index['issues'])} 项，"
+        f"降级或省略 {len(result['degraded'])} 项。",
+        f"独立审片建议 {result['review']['verdict']}，详见 {folder}/review.json。",
+        "待人工复核　" + "、".join(result["pending"]),
+    ]
+    dest = root / "delivery.txt"
+    text = "\n".join(lines) + "\n"
+    if not dest.exists() and not dest.is_symlink():
+        publish_text(dest, text)
+    require(not dest.is_symlink() and dest.read_bytes() == text.encode(), "交付摘要冲突")
+    return dest

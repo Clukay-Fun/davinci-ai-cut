@@ -381,29 +381,22 @@ def run(root):
     from .review import finish
 
     result = finish(root, first, bundle, tm, selection, config["retries"], execute, record)
-    from .handoff import audit
+    from .handoff import audit, write_brief
 
     audit(root, result, tm)
-    finalize(root, result)
-
-
-def finalize(root, result):
-    from davinci_ai_cut.review_center import receipt
-
     report = root / "delivery.json"
     if not report.exists():
-        publish(report, result | {"review_center": receipt(root, result)})
+        publish(report, result)
     require(not report.is_symlink(), "交付记录不可为链接")
-    saved = load(report)
-    page = saved.pop("review_center", None)
-    require(saved == result, "交付记录与当前产物冲突")
+    require(load(report) == result, "交付记录与当前产物冲突")
+    brief = write_brief(root, result)
     record(
         root,
         "delivered",
         cut=result["cut"],
         project=result["project"],
         report=str(report),
-        review_center=page,
+        brief=str(brief),
     )
 
 

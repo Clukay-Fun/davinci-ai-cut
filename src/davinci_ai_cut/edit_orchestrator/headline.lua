@@ -75,11 +75,14 @@ local function headline(p,t,export)
                 mask.Height=bg.height
                 local paper=node("Background",key.."Tint"..j,j*4-1,-1)
                 paper.TopLeftRed,paper.TopLeftGreen,paper.TopLeftBlue=rgb(bg.color)
-                paper.TopLeftAlpha=bg.opacity
+                -- Lower the contribution of the complete opaque fill: changing the
+                -- alpha alone can leave unassociated RGB and clip the wall to white.
+                paper.TopLeftAlpha=1
                 paper.EffectMask=mask.Mask
                 local merge=node("Merge",key.."Back"..j,j*4-1,1)
                 merge.Background=chain.Output
                 merge.Foreground=paper.Output
+                merge.Blend=bg.opacity
                 chain=merge
             end
             local tx=node("TextPlus",key.."Line"..j,j*4,-1)
@@ -122,7 +125,10 @@ local function headline(p,t,export)
             for _,at in ipairs({a,b}) do
                 local center=mask:GetInput("Center",at)
                 check(same(center[1],line.x) and same(center[2],line.y) and same(mask:GetInput("Width",at),bg.width) and same(mask:GetInput("Height",at),bg.height),"theme_box_geometry")
-                check(same(paper:GetInput("TopLeftRed",at),red) and same(paper:GetInput("TopLeftGreen",at),green) and same(paper:GetInput("TopLeftBlue",at),blue) and same(paper:GetInput("TopLeftAlpha",at),bg.opacity),"theme_bg_color")
+                local blend=q.surfaceMode=="blend"
+                check(same(paper:GetInput("TopLeftRed",at),red) and same(paper:GetInput("TopLeftGreen",at),green) and same(paper:GetInput("TopLeftBlue",at),blue) and same(paper:GetInput("TopLeftAlpha",at),blend and 1 or bg.opacity),"theme_bg_color")
+                check(same(merge:GetInput("Blend",at),blend and bg.opacity or 1),"theme_bg_mix")
+                if blend then out.surfaceMode="blend" end
             end
             chain=merge.Name
         end

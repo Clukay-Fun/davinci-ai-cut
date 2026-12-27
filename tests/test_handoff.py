@@ -62,3 +62,33 @@ def test_conflicting_listen_guide_is_not_reused_or_overwritten(tmp_path, monkeyp
     with pytest.raises(ValueError, match="执行证据"):
         handoff.audit(tmp_path, None, None)
     assert path.read_bytes() == saved
+
+
+def test_brief_lists_only_verified_delivery_assets_and_preserves_prior_text(tmp_path):
+    publish(
+        tmp_path / "execution.json",
+        dict(
+            version="version",
+            issues=[],
+            media=[dict(relative="media/中文 #1.mov"), dict(relative="theme-alpha.mov")],
+        ),
+    )
+    result = dict(
+        plan="version",
+        cut="cut-1-0",
+        mixed=None,
+        proof=dict(frames=123),
+        degraded=[dict(reason="no_authorized_music")],
+        review=dict(verdict="keep"),
+        pending=["剪口和同步"],
+    )
+    report = handoff.write_brief(tmp_path, result)
+    text = report.read_text()
+    assert "cut-1-0/after.mp4" in text and "cut-1-0/backup.drp" in text
+    assert "theme-alpha.mov" in text and "中文 #1.mov" in text
+    assert "未生成" in text and "mixed.mp4" not in text
+    assert "待人工复核" in text and "剪口和同步" in text
+    assert handoff.write_brief(tmp_path, result) == report
+    with pytest.raises(ValueError, match="交付摘要冲突"):
+        handoff.write_brief(tmp_path, result | dict(mixed="cut-1-0/mixed.mp4"))
+    assert report.read_text() == text

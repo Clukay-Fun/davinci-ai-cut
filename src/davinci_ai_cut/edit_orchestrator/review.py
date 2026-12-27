@@ -46,7 +46,8 @@ BRIEF = """独立检查实际渲染结果。先看当前抽帧，未提供导演
 aesthetics 单独评价成片质感、模板痕迹、内容重复、层级、标题与字幕配合、颜色字体装饰一致、
 图卡理解增量、动态自然度和手机读感，每项给短句与样本依据。
 judgment 只评审美 retain、improve 或 reject。
-主题只是编辑摘要，核对全文与条件，缺少连续证据须说清。标题修改保留人工意见。
+主题只是编辑摘要，核对全文与条件，检查与转折或收尾句的近义复述。标题修改保留人工意见。
+对同屏的主题和比较，分别核对数据角色、前后语境、字幕与人物净空及退场时机。缺少连续证据须说清。
 观察与建议每项不超过 150 字。findings 最多三条，id 须原样引用，confidence 在 0 到 1 之间。"""
 
 
@@ -65,6 +66,12 @@ def sample(plan, tm, ranges):
     }
     count = min(15, stop // 10)
     require(count >= len(pins) and count > 0, "不能充分抽查修订区")
+    if plan.get("headlines") and plan.get("cards"):
+        # Prioritize active comparisons, while retaining room for cuts and speech.
+        comparisons = {
+            (o["start"] + o["end"]) // 2 for o in plan["cards"] if o["kind"] == "compare"
+        }
+        pins.update(spread(comparisons, min(count - len(pins), 3)))
     frames = pins | set(spread(cuts | fx, min(count - len(pins), 6)))
     return sorted(frames | set(spread(set(mids) - frames, count - len(frames))))
 
@@ -93,6 +100,8 @@ def inspect(cut, tm, previous=None, ranges=(), *, evidence=None):
         }
         if key == "headline":
             target.update(copy=[line["text"] for line in o["lines"]])
+        if key.startswith("card-") and plan.get("headlines"):
+            target.update(quotes=[dict(cue=v["cue"], text=v["text"]) for v in o["lines"]])
         if key.startswith("cue-"):
             target.update(
                 copy="".join(v["text"] for v in o["layers"]),

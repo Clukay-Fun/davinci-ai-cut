@@ -34,7 +34,7 @@ DESIGN = fields(
     exclusions=string(),
     phone=string(),
 )
-# Earlier decisions remain replayable under the exact prompt and schema they used.
+# Older plans without a surface can still be rebuilt for readback.
 WITH_SURFACE = fields(
     **DESIGN["properties"], surface=fields(color=HEX, opacity=number(0, 0.22), reason=string())
 )
@@ -49,7 +49,11 @@ title 是独立固定主题，默认可空；若明确要求必须启用。使�
 separator 为词组间分隔 space、dot、bar、none。每行最长约 10 字，宽度≈字数×size×0.56。
 每行中心 x 从左计，y 从底计，x 两侧至少留 0.09，y 在 0.79 至 0.91，size 0.075 至 0.155。
 两行中心距离至少 0.075，避免头顶。注意浅墙深字或深景浅字。无必要不要加第二行。
-card_finish 为 none、type（透明文字）、panel（必要时承托）。固定标题已用上方空间时只能 none。
+card_finish 为 none、type（透明文字）、panel（必要时承托）。\
+全片标题可以独立存在。若两句事实需同时对照，可预留透明 type 空间，最终仍可不加卡。
+有主题时不得用 panel。选择 type 时建议单行主题 y≈0.88，最低行 y−0.38×size 至少 0.81。
+将每条标题与全片逐句核对，尤其注意跨词拼接后与后段转折句近义重复。
+选择全片的识别线索，不抢说底部结论。title_strategy 解释怎样避开最接近的一句。
 给出字幕字体、字重、颜色与强调色方案。phone 写缩小到手机宽后的具体取舍。"""
 
 
@@ -87,7 +91,7 @@ def resolve_rows(art, cues, required=False):
     surface = art.get("surface")
     require(not surface or not surface["opacity"] or art["title"], "无标题时不可加底色")
     require(not required or art["title"], "用户要求全局主题")
-    require(not art["title"] or art["card_finish"] == "none", "固定标题与图卡争抢头部")
+    require(not art["title"] or art["card_finish"] != "panel", "固定主题下只允许透明比较")
     rows = []
     for v in art["title"]:
         parts = v["fragments"]

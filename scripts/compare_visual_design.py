@@ -1,12 +1,16 @@
-"""Compare two independent delivered renders against a baseline, on identical frames."""
+"""Compare three verified deliveries using only their captions and matching sampled frames."""
 
 import argparse
+import re
 from pathlib import Path
 
-from davinci_ai_cut.edit_orchestrator.baseline import load, require
+from davinci_ai_cut.edit_orchestrator.baseline import digest, fingerprint, load, require
 from davinci_ai_cut.edit_orchestrator.director import spread
+from davinci_ai_cut.edit_orchestrator.handoff import listening_points
 from davinci_ai_cut.edit_orchestrator.model import Sample, ask, fields, string
-from davinci_ai_cut.review_center.evidence import collect
+from davinci_ai_cut.edit_orchestrator.store import current
+from davinci_ai_cut.edit_orchestrator.worker import status
+from davinci_ai_cut.fcpxml_builder import TimelineMap
 
 BRIEF = """盲评三张同时间轴的逐帧样本表，按顺序为历史基线、候选 A、候选 B。
 不假设新版本必然更好。依据文案和实际画面判断主题准确性、内容重复、手机字阶与留白、
@@ -23,53 +27,120 @@ CONTRACT = fields(
 )
 
 
-def compare(roots, output):
-    jobs = [load(root / "delivery.json") for root in roots]
-    verified = [collect(root, job) for root, job in zip(roots, jobs, strict=True)]
-    first = verified[0]
+def read(path):
+    require(path.resolve() == path and path.is_file(), f"缺少可信证据 {path.name}")
+    return load(path)
+
+
+def verified_delivery(root):
+    """Read a completed task without restaging media or replaying historical decisions."""
+    event = status(root)
+    result = read(root / "delivery.json")
+    index = read(root / "execution.json")
+    name = result["cut"]
     require(
-        len(set(d["job"] for d in verified)) == 3
-        and len({d["movies"][0]["sha"] for d in verified}) == 3,
+        event["state"] == "delivered"
+        and event["job"] == index["job"]
+        and event["cut"] == name
+        and re.fullmatch(r"cut-(safe|\d+)-\d+", name),
+        "需提供已交付的独立任务",
+    )
+    cut = root / name
+    state = current(cut)
+    plan = read(cut / "edit-plan.json")
+    op = index["operations"][name]
+    assets = state["artifacts"]
+    proof = state["proof"]
+    require(
+        state["phase"] == op["phase"] == "done"
+        and state["status"] == op["status"] == "verified"
+        and op["project"] == state["project"] == index["project"] == result["project"]
+        and op["receipts"]["after"]["render"] == "Complete"
+        and state["plan"] == digest(plan) == result["plan"] == index["version"]
+        and assets == result["artifacts"] == index["backups"]
+        and proof == index["verification"] == result["proof"]
+        and result["review"] == read(cut / "review.json")
+        and result["revision_history"] == index["iterations"]
+        and read(cut / "video-review.json")["source"]["source_file_sha256"]
+        == assets["after"]["sha256"],
+        "成片与执行证据冲突",
+    )
+    admitted = read(root / "admitted.json")
+    bundle, hashes = admitted["bundle"], admitted["hashes"]
+    require(
+        hashes == index["source"] and state["baseline"] == digest([bundle, hashes]),
+        "剪辑基准与准入记录冲突",
+    )
+    tm = TimelineMap.from_dict(load(Path(bundle["timeline"]), identity=hashes["timeline"]))
+    stop = proof["frames"]
+    mapping = listening_points(tm, stop, [])["listening_map"]
+    require(mapping == index.get("listening_map", mapping), "剪口索引冲突")
+    media = cut / "media" / Path(bundle["video"]).name
+    require(
+        media.resolve() == media
+        and dict(relative=str(media.relative_to(cut)), **hashes["video"]) in index["media"]
+        and fingerprint(media) == hashes["video"],
+        "原片身份不符",
+    )
+    for key, filename in (("original", "after.mp4"), ("drp", "backup.drp"), ("media", "media")):
+        require(result[key] == str(cut / filename), "交付路径冲突")
+    for key, filename in (
+        ("after", "after.mp4"),
+        ("before", "before.mp4"),
+        ("backup", "backup.drp"),
+    ):
+        require(fingerprint(cut / filename) == assets[key], f"交付文件变化 {filename}")
+    if plan.get("headlines"):
+        carrier = fingerprint(cut / "theme-alpha.mov")
+        require(dict(relative="theme-alpha.mov", **carrier) in index["media"], "透明载体变化")
+    cues = [
+        [row["start"], row["end"], "".join(layer["text"] for layer in row["layers"])]
+        for row in plan["operations"]
+    ]
+    positions = {
+        (row["start"] + row["end"]) // 2
+        for group in ("operations", "cards", "moves", "headlines")
+        for row in plan.get(group, [])
+    }
+    return dict(
+        job=index["job"],
+        path=cut / "after.mp4",
+        source=assets["after"],
+        timing=(hashes["video"], hashes["timeline"], stop, mapping, proof["audio"]),
+        frames=stop,
+        cues=cues,
+        positions=positions,
+    )
+
+
+def compare(roots, output, *, pin_frames=()):
+    versions = [verified_delivery(root) for root in roots]
+    first = versions[0]
+    require(
+        len(versions) == len({d["job"] for d in versions}) == 3
+        and len({d["source"]["sha256"] for d in versions}) == 3,
         "需要独立任务与不同成片",
     )
-    for d, job in zip(verified[1:], jobs[1:], strict=True):
-        require(
-            all(d[k] == first[k] for k in ("source", "timeline", "frames", "fps", "ranges"))
-            and jobs[0]["proof"]["audio"] == job["proof"]["audio"],
-            "原片、剪口或原声不同，不作同点对照",
-        )
-
-    def copy(d):
-        return [
-            (row["start"], row["end"], row["title"])
-            for row in d["events"]
-            if row["group"] == "字幕"
-        ]
-
-    cues = copy(first)
-    require(cues and all(copy(d) == cues for d in verified[1:]), "字幕内容或时间改变")
-    stop = first["frames"]
-    positions = {0, stop - 1}
-    for d in verified:
-        positions.update(
-            (row["start"] + row["end"]) // 2
-            for row in d["events"]
-            if row["group"] in ("图卡", "字幕", "构图", "主题")
-        )
-    frames = spread(positions, min(15, stop // 12))
-    require(len(frames) > 2, "画面过短")
-    samples = [
-        Sample(root / job["cut"] / "after.mp4", frames, job["artifacts"]["after"])
-        for root, job in zip(roots, jobs, strict=True)
-    ]
-    return ask(
-        output,
-        "review",
-        BRIEF,
-        dict(frames=frames, cues=[list(v) for v in cues]),
-        CONTRACT,
-        samples,
+    require(
+        all(d["timing"] == first["timing"] for d in versions[1:]),
+        "原片、剪口或原声不同，不作同点对照",
     )
+    cues = first["cues"]
+    require(cues and all(d["cues"] == cues for d in versions[1:]), "字幕内容或时间改变")
+    stop = first["frames"]
+    limit = min(15, stop // 12)
+    positions = {0, stop - 1}.union(*(d["positions"] for d in versions))
+    pins = set(pin_frames)
+    if pins:
+        pins.update((0, stop - 1))
+    require(
+        len(pins) <= limit and all(type(f) is int and 0 <= f < stop for f in pins),
+        "定点帧超出范围或抽样上限",
+    )
+    frames = sorted(pins.union(spread(positions - pins, limit - len(pins))))
+    require(len(frames) > 2, "画面过短")
+    samples = [Sample(d["path"], frames, d["source"]) for d in versions]
+    return ask(output, "review", BRIEF, dict(frames=frames, cues=cues), CONTRACT, samples)
 
 
 if __name__ == "__main__":
@@ -77,6 +148,10 @@ if __name__ == "__main__":
     parser.add_argument("jobs", nargs=3, type=Path, metavar="JOB")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--allow-model", action="store_true", required=True)
+    parser.add_argument(
+        "--pin-frame", type=int, action="append", default=[], help="必查剪后帧，可重复"
+    )
     options = parser.parse_args()
     require(options.output.suffix == ".json" and not options.output.exists(), "需要独立的新 JSON")
-    print(compare([p.absolute() for p in options.jobs], options.output.absolute()))
+    roots = [p.absolute() for p in options.jobs]
+    print(compare(roots, options.output.absolute(), pin_frames=options.pin_frame))

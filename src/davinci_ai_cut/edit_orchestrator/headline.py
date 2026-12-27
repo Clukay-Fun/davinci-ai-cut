@@ -78,6 +78,7 @@ def verify_identity(q, r):
         and all(ids)
         and not set(ids) & set(r["objects"].split(","))
         and r["theme"] == q.get("themeIdentity", r["theme"])
+        and r.get("surfaceMode") == q.get("surfaceMode")
         and int(r["titleRows"]) == len(q["headline"]["lines"]),
         "全局标题回读不符",
     )

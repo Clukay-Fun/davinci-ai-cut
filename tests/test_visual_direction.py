@@ -206,3 +206,68 @@ def test_opt_in_surface_and_canvas_guard():
     )
     with pytest.raises(ValueError, match="竖屏"):
         visual.direct_art(None, {}, None, True, landscape)
+
+
+def test_theme_allows_optional_transparent_comparison_and_critic_samples_it(monkeypatch):
+
+    tm = build_timeline_map(
+        Fraction(10), Fraction(30), [], source={"display_width": 1080, "display_height": 1920}
+    )
+    style = ART["subtitle"] | dict(accent="#FFDD88")
+    cues = [
+        dict(
+            id=f"cue-{n}",
+            cue=n,
+            segment=0,
+            start=start,
+            end=end,
+            review=False,
+            layers=[dict(text=text, x=0.5, y=0.29, size=0.1, zoom=1)],
+        )
+        for n, start, end, text in (
+            (1, 2, 59, "实际需要8万元"),
+            (2, 60, 120, "却计划汇20万元"),
+            (3, 140, 202, "请家长核实汇款"),
+        )
+    ]
+
+    def captions(*args):
+        return dict(style=style, operations=deepcopy(cues))
+
+    monkeypatch.setattr(sequence, "design", captions)
+    art = ART | dict(
+        card_finish="type",
+        title=[ROW | dict(y=0.89, fragments=[dict(cue=3, text="核实汇款")])],
+        surface=dict(color="#F0EADE", opacity=0.15, reason="浅墙明暗变化"),
+    )
+    track = {str(f): [[0.34, 0.5, 0.61, 0.63, 0.95]] for f in sequence.frames(tm)}
+    card = dict(
+        kind="compare",
+        first=2,
+        last=2,
+        lines=[dict(cue=1, text="需要8万元"), dict(cue=2, text="汇20万元")],
+        reason="保留预算与计划汇款的差异",
+        asset="",
+        ink="#213242",
+        paper="#EEEEDD",
+        accent="#FFDD88",
+    )
+    base = dict(art=art, style=style, cards=[], moves=[])
+    plain = sequence.compose({}, tm, "task", "base", base, track)
+    both = sequence.compose({}, tm, "task", "base", base | dict(cards=[card]), track)
+    assert both["headlines"] == plain["headlines"]
+    assert both["operations"] == plain["operations"]
+    assert both["cards"][0]["finish"] == "type" and not plain["cards"]
+    assert 90 in review.sample(both, tm, ())
+    assert sequence.validate_sequence(both, {}, tm, "task", "base") == both
+    both["cards"][0]["lines"][0]["y"] = 0.89
+    with pytest.raises(ValueError, match="合成指令"):
+        sequence.validate_sequence(both, {}, tm, "task", "base")
+
+
+def test_surface_readback_requires_matching_blend_receipt():
+    q = dict(moves=[], headline=dict(lines=[ROW]), surfaceMode="blend")
+    r = dict(theme="item,carrier", objects="picture,source", titleRows="1", moves="0")
+    with pytest.raises(ValueError, match="标题回读"):
+        sequence.readback(q, r)
+    sequence.readback(q, r | dict(surfaceMode="blend"))

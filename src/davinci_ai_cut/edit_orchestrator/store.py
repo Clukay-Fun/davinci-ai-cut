@@ -13,8 +13,12 @@ from .plan import build
 
 
 def publish(path, obj):
+    publish_text(path, canonical(obj) + "\n")
+
+
+def publish_text(path, text):
     with NamedTemporaryFile(dir=path.parent) as f:
-        f.write((canonical(obj) + "\n").encode())
+        f.write(text.encode("utf-8"))
         f.flush()
         os.fsync(f.fileno())
         os.link(f.name, path)

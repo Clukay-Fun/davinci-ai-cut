@@ -71,7 +71,11 @@ cards 可选 title、note、compare（两行）、image（至少 5 秒）。每�
 motion 中 underline 目标为图卡列表下标，dip 目标为左段号且 strength 不超过 0.42，
 outro 目标为最后一句编号且不超过 0.55。音乐、音效只选下发的可用 ID，无音乐则两项均为空。
 按 visual_design 执行，字幕 font、face、fill 以及 palette.accent 原样采用。固定主题由独立轨执行，\
-有主题或 card_finish=none 时 cards 必须为空。局部文字只在跨句对照等确有信息增量时使用。\
+card_finish=none 时不加卡。固定标题允许配 type 轻量横排对照，绝不要求添加。\
+仅当此前一句与当前一句有值得同时理解的不同事实，且可在同一保留段内读完时，才考虑使用。
+此时仅用 compare，first=last=当前句编号，lines 按先后分别引用前句和当句的简短原词，\
+保留完整金额单位，避免复制整句。ink 须与实际画面对比，paper 为背景估色，不绘制底板。\
+理由明确说明信息增量。不附加 underline。若无增益或显拥挤就在 omissions 说明舍弃。\
 不要引用不存在的段号或编号。每条理由须简短单行。"""
 
 

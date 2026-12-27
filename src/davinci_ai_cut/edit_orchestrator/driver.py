@@ -191,6 +191,13 @@ def request_for(folder, state, bundle, tm, op):
                     q["headline"] = dict(
                         lines=op["headlines"][0]["lines"], path=carrier(folder, op, tm)
                     )
+                    # Older projects used Background alpha without premultiplication.
+                    # Preserve their readback and bind new renders to the Merge control.
+                    if any(line.get("backdrop") for line in q["headline"]["lines"]) and (
+                        step == "materialize"
+                        or receipts["materialize"].get("surfaceMode") == "blend"
+                    ):
+                        q["surfaceMode"] = "blend"
                     if step not in ("materialize", "rebind"):
                         q["themeIdentity"] = receipts["rebind" if restored else "materialize"][
                             "theme"

@@ -42,6 +42,12 @@ local function cardLayer(row,node,comp,chain,offset,spline)
         local fg=check(comp:FindTool(key.."Fill"),"missing_fill")
         check(link(m.Background)==chain and link(m.Foreground)==fg.Name,"panel_link")
         check(same(m:GetInput("Blend",a+offset),1) and same(m:GetInput("Blend",b-1+offset),1),"panel_time")
+        if row.finish=="type" then
+            local span=q.spans[row.segment+1]
+            if a>span[1] then check(same(m:GetInput("Blend",a-1+offset),0),"early_card") end
+            if b<span[2] then check(same(m:GetInput("Blend",b+offset),0),"late_card") end
+            check(fg:GetInput("Font",a+offset)==q.style.font and fg:GetInput("Style",a+offset)==q.style.face,"card_font")
+        end
         local t=a+offset
         if shape then
             local mask=check(comp:FindTool(key.."Mask"),"panel_mask")
