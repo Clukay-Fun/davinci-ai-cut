@@ -1,6 +1,7 @@
 -- A single video-only top track, one item for the whole edited duration.
 local function headline(p,t,export)
     local row=q.headline
+    if q.verifyText then out.themeText="" end
     local mp=p:GetMediaPool()
     local origin=t:GetStartFrame()
     local length=q.spans[#q.spans][2]
@@ -155,9 +156,12 @@ local function headline(p,t,export)
             tx:SetInput("SoftnessX3",1)
             tx:SetInput("SoftnessY3",1)
         end
-        for _,at in ipairs({a,b}) do
+        local times=q.verifyText and {a,math.floor((a+b)/2),b} or {a,b}
+        for _,at in ipairs(times) do
             local center=tx:GetInput("Center",at)
-            check(tx:GetInput("StyledText",at)==line.text and tx:GetInput("Font",at)==line.font and tx:GetInput("Style",at)==line.face,"theme_copy")
+            local body=tx:GetInput("StyledText",at)
+            if q.verifyText and at==a then out.themeText=out.themeText..#body..":"..body end
+            check(body==line.text and tx:GetInput("Font",at)==line.font and tx:GetInput("Style",at)==line.face,"theme_copy")
             check(same(tx:GetInput("Size",at),line.size) and same(center[1],line.x) and same(center[2],line.y),"theme_layout")
             check(same(tx:GetInput("Red1",at),red) and same(tx:GetInput("Green1",at),green) and same(tx:GetInput("Blue1",at),blue) and same(m:GetInput("Blend",at),1),"theme_color")
             if q.printing and q.step~="apply" then

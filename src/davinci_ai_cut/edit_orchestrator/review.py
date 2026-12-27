@@ -81,8 +81,11 @@ def inspect(cut, tm, previous=None, ranges=(), style_profile=None, *, evidence=N
     bundle, _, plan = context(cut, state)
     path = cut / "after.mp4"
     audit = cut / "video-review.json"
+    from .protocol import expected_cues, sample_script
+
     if not audit.exists():
-        cli("video-review", path, "--srt", bundle["srt"], "--output", audit)
+        srt = sample_script(cut, plan, bundle["srt"], create=True)
+        cli("video-review", path, "--srt", srt, "--output", audit)
     report = load(audit)
     require(
         report["source"]["source_file_sha256"] == state["artifacts"]["after"]["sha256"],
@@ -118,6 +121,20 @@ def inspect(cut, tm, previous=None, ranges=(), style_profile=None, *, evidence=N
         identity = load(cut / "fingerprints.json")["script"]
         data["full_copy"] = verified_bytes(Path(bundle["script"]), identity).decode("utf-8-sig")
         data["style_profile"] = style_profile
+        if "caption_source" in plan.get("intent", {}).get("protocol", {}):
+            req = load(cut.parent / "requirements.json")
+            data["copy_role"] = "原稿仅供校对。字幕以保留口播为准，ASR 候选未经听审。"
+            data["retained_asr"] = [
+                dict(
+                    segment=r["segment_index"],
+                    text=r["heard"],
+                    start_ms=r["start_ms"],
+                    end_ms=r["end_ms"],
+                )
+                for r in expected_cues(req, plan)
+            ]
+            data["retained_tokens"] = "".join(t["text"] for t in req["content"]["tokens"])
+            data["unknown_ranges"] = req["content"]["speech"]["unknown"]
     else:
         data["rendered_copy"] = [
             "".join(v["text"] for v in c["layers"]) for c in plan["operations"]

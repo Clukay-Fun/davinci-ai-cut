@@ -3,6 +3,7 @@
 from fractions import Fraction
 from statistics import median
 
+from . import protocol
 from .baseline import digest
 
 
@@ -13,6 +14,10 @@ def _native(req, plan, state):
     after, backup = records["after"], records["backup"]
     objects = plan["operations"]
     for step, r in (("after", after), ("backup", backup)):
+        if plan["schema_version"] == "2.9":
+            rows = [row for head in plan["headlines"] for row in head["lines"]]
+            if not protocol.readback_matches(objects, rows, r):
+                return False
         if not (
             r["step"] == step
             and r["status"] == "ok"
@@ -62,7 +67,16 @@ def _title(req, plan, state, issue):
     if expected["expected"] is not None:
         # Only an explicit, provenance-checked title can establish a content mismatch.
         actual = "".join(row["text"] for row in rows)
-        status = "match" if actual == expected["expected"] else "mismatch"
+        text = expected["expected"]
+        if "source" in expected:
+            from .locked_title import display_text
+
+            text = display_text(text)
+            if "\n" in expected["expected"] and expected["expected"].splitlines() != [
+                r["text"] for r in rows
+            ]:
+                issue("H", "TITLE_BREAK", "标题原有换行改变")
+        status = "match" if actual == text else "mismatch"
         if status == "mismatch":
             issue("H", "TITLE_MISMATCH", "计划标题与独立指定标题逐字不符")
     elif expected["unstructured"]:
@@ -165,7 +179,7 @@ def _observed(cue, op, sample, stable_start, fps):
 
 def _captions(req, plan, state, video, native, issue):
     samples = {s["cue_index"]: s for s in video["caption_samples"]}
-    cues = {c["index"]: c for c in req["content"]["cues"]}
+    cues = {c["index"]: c for c in protocol.expected_cues(req, plan)}
     if len(samples) != len(video["caption_samples"]) or not samples.keys() <= cues.keys():
         issue("H", "OCR_IDENTITY", "实帧检查包含重复或未知位置")
     for key in ("subtitle_safe_area", "subtitle_truncation", "face_overlap"):
@@ -220,7 +234,7 @@ def inspect_render(req, plan, state, video, review, issues):
     identity = state["artifacts"]["after"]
     source = video["source"]
     bound = (
-        plan["schema_version"] == "2.8"
+        protocol.matches(req, plan)
         and video["schema_version"] == "1.0"
         and video["analysis"]["frame_count"] == req["spans"][-1][1]
         and state["status"] == "verified"
@@ -251,4 +265,55 @@ def inspect_render(req, plan, state, video, review, issues):
         issue(severity, "VIDEO_CHECK", kind)
     return dict(
         native=native, visible=visible, title=title, portrait=portrait, calibrated=calibrated
+    )
+
+
+def text_objects(plan, state, video, checks):
+    """Index the verified native layers separately from the independent OCR samples."""
+    receipt = state["receipts"]["backup"]
+    run = plan["run_id"][:8]
+    samples = {s["cue_index"]: s for s in video["caption_samples"]}
+    identities = receipt["objects"].split(",")
+    captions = []
+    for op in plan["operations"]:
+        cue = op["cue"]
+        captions.append(
+            dict(
+                id=op["id"],
+                track=1,
+                clip=identities[2 * op["segment"]],
+                span_ids=op["span_ids"],
+                interval=[op["start"], op["end"]],
+                layers=[
+                    dict(tool=f"Caption{run}C{cue}L{i}Text", parameters=digest(layer))
+                    for i, layer in enumerate(op["layers"], 1)
+                ],
+                complete_frames=op["evidence_frames"],
+                samples=samples.get(cue, {}).get("sampled_times", []),
+                stable_confirmed=cue in checks["visible"],
+            )
+        )
+    return dict(
+        schema_version="1.0",
+        run=state["run"],
+        plan=state["plan"],
+        project=receipt["project"],
+        timeline=receipt["timeline"],
+        native=checks["native"],
+        requests={step: state["receipts"][step]["request"] for step in ("after", "backup")},
+        captions=captions,
+        title=[
+            dict(
+                id=h["id"],
+                track=2,
+                identity=receipt.get("theme"),
+                interval=[h["start"], h["end"]],
+                layers=[
+                    dict(tool=f"Topic{run}Line{i}", parameters=digest(row))
+                    for i, row in enumerate(h["lines"], 1)
+                ],
+                content=checks["title"]["content"],
+            )
+            for h in plan["headlines"]
+        ],
     )

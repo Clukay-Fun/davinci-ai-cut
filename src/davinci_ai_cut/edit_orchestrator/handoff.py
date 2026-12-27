@@ -71,7 +71,12 @@ def execution_index(root, result, tm):
     events = [load(p) for p in records]
     admitted = load(root / "admitted.json")
     alignment = admitted["bundle"]["alignment"]
-    cues = load(Path(alignment))["cues"]
+    if "caption_source" in plan.get("intent", {}).get("protocol", {}):
+        from .protocol import expected_cues
+
+        cues = expected_cues(load(root / "requirements.json"), plan)
+    else:
+        cues = load(Path(alignment))["cues"]
     video = load(folder / "video-review.json")
     require(
         video["source"]["source_file_sha256"] == state["artifacts"]["after"]["sha256"],

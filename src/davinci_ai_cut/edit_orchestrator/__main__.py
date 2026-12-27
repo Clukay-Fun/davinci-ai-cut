@@ -16,7 +16,7 @@ def configure_parser(parser):
     auto = commands.add_parser("start", help="按已核对的样片风格规范剪辑并独立审片")
     auto.add_argument("--inputs", type=Path, help="已校验的 V1 清单")
     auto.add_argument("--video", type=Path)
-    auto.add_argument("--script", type=Path, help="拍摄原文")
+    auto.add_argument("--script", type=Path, help="拍摄前口播正文，不含独立标题")
     auto.add_argument(
         "--script-origin",
         choices=("original", "reference"),
@@ -25,6 +25,7 @@ def configure_parser(parser):
     auto.add_argument("--model-dir", type=Path)
     auto.add_argument("--assets", type=Path, help="本机授权素材库 JSON")
     auto.add_argument("--style-profile", type=Path, help="必填，已核对的 Style Profile JSON")
+    auto.add_argument("--title-file", type=Path, help="独立 UTF-8 标题文件，锁定原字、空格和标点")
     auto.add_argument("--require-title", action="store_true", help="要求固定主题，无法取证时停止")
     auto.add_argument("--preferences", default="", help="仅填写可交给模型的当期适配限制")
     auto.add_argument("--from-task", type=Path)

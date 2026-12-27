@@ -4,10 +4,11 @@ from bisect import bisect_left
 from fractions import Fraction
 from pathlib import Path
 
+from . import protocol
 from .baseline import canonical, digest, load, require, verified_bytes
 from .coverage import assess_content, build_content
 from .plan import segments
-from .quality_evidence import inspect_render
+from .quality_evidence import inspect_render, text_objects
 from .store import publish
 
 POLICY = "release.1"
@@ -35,8 +36,13 @@ def _speech_regions(transcript, tm):
 
 
 def build_requirements(job, config, bundle, hashes, tm, profile, *, title=None):
-    """Freeze from admitted sources before selection. Only offline replay has a split title."""
-    require(config["direction_schema"] == "reference.1", "未受支持的导演协议")
+    """Freeze before selection. Only legacy offline replay may pass title text directly."""
+    local = config["direction_schema"] == "reference.2"
+    require(local or config["direction_schema"] == "reference.1", "未受支持的导演协议")
+    from .retained import SOURCE
+
+    speech = "caption_source" in config
+    require(not speech or (local and config["caption_source"] == SOURCE), "未知字幕来源")
     body = Path(bundle["script"])
     script = verified_bytes(body, hashes["script"]).decode("utf-8-sig")
     transcript = load(Path(bundle["transcript"]), identity=hashes["transcript"])
@@ -46,10 +52,43 @@ def build_requirements(job, config, bundle, hashes, tm, profile, *, title=None):
         and tm.source["file_size_bytes"] == hashes["video"]["size"],
         "剪后映射与准入视频不符",
     )
-    content = build_content(script, alignment, transcript, tm, srt=body.suffix.lower() == ".srt")
+    content = build_content(
+        script,
+        alignment,
+        transcript,
+        tm,
+        srt=body.suffix.lower() == ".srt",
+        local=local,
+        speech=speech,
+    )
     params = profile["parameters"]
     expected = params["title"]
-    if title is not None:
+    extra = {}
+    if local:
+        from .intake import title_lock
+        from .locked_title import conflicts
+
+        require(title is None, "新协议只接受准入的标题文件")
+        lock = title_lock(config)
+        extra = dict(
+            source={k: v for k, v in config["title_input"].items() if k != "path"}, conflicts=[]
+        )
+        if lock:
+            require(config["snapshot"]["title"] == extra["source"]["identity"], "标题准入身份异常")
+            title = lock["text"]
+            # Exclude SRT headers and discarded takes. Do not form a claim across a cut.
+            from itertools import groupby
+
+            spoken = "\n".join(
+                "".join(t["text"] for t in group)
+                for _, group in groupby(content["tokens"], key=lambda t: t["segment"])
+            )
+            body_text = "\n".join(line["text"] for line in content["lines"])
+            for origin, text in (("script", body_text), ("speech", spoken)):
+                extra["conflicts"].extend(
+                    dict(origin=origin, code=code) for code in conflicts(title, text)
+                )
+    elif title is not None:
         title = title.removesuffix("\n").removesuffix("\r")
         require(title.strip(), "独立标题证据为空")
     return dict(
@@ -67,6 +106,7 @@ def build_requirements(job, config, bundle, hashes, tm, profile, *, title=None):
         content=content,
         speech_regions=_speech_regions(transcript, tm),
         title=dict(
+            **extra,
             required=bool(config["require_title"] or title or expected["mode"] == "persistent"),
             rows=expected["rows"] if expected["mode"] == "persistent" else 0,
             expected=title,
@@ -123,10 +163,10 @@ def evaluate(req, plan, state, video, review):
     metrics = assess_content(req["content"], plan, issues)
     acoustic = _gaps(req, plan["operations"])
     evidence = inspect_render(req, plan, state, video, review, issues)
-    # The V1 report samples the original cues. An unlocated cue gets no credit even
+    # Sample the original cues or independently derived pages. No credit even
     # when a different caption happens to cover the same stretch of the timeline.
     observed = [o for o in plan["operations"] if o["cue"] in evidence["visible"]]
-    subset = assess_content(req["content"], {"operations": observed}, [])
+    subset = assess_content(req["content"], plan | {"operations": observed}, [])
     # Unobserved pixels must stay unknown. A missing OCR match cannot establish
     # that text known to exist in the plan was absent from the actual render.
     confirmed = {}
@@ -140,7 +180,15 @@ def evaluate(req, plan, state, video, review):
             unverified=planned["unverified"] + planned["matched"] - verified,
             exempt=planned["exempt"],
         )
-    if any(confirmed[key]["matched"] != metrics[key]["matched"] for key in ("T", "A", "F")):
+    if "speech" in req["content"]:
+        confirmed["A"]["associated"] = subset["A"]["associated"]
+        confirmed["A"]["unverified_on_screen"] = (
+            metrics["A"]["associated"] - subset["A"]["associated"]
+        )
+    if any(
+        confirmed[key]["matched"] != metrics[key]["matched"]
+        for key in (("A", "F") if "speech" in req["content"] else ("T", "A", "F"))
+    ) or confirmed["A"].get("unverified_on_screen"):
         issues.append(dict(severity="U", code="FRAME_COVERAGE", detail="实帧未证实全部计划关联"))
     if evidence["calibrated"]:
         acoustic["priority_gaps"] = [
@@ -194,6 +242,24 @@ class Blocked(ValueError):
         super().__init__("质量门禁阻断交付，详见 quality.json")
 
 
+def ensure_title(root, req):
+    conflicts = req["title"].get("conflicts", [])
+    if not conflicts:
+        return
+    report = dict(
+        schema_version="1.0",
+        policy=POLICY,
+        job=req["job"],
+        requirements=digest(req),
+        decision="blocked",
+        reason_code="quality_defect",
+        stage="title_intake",
+        issues=[dict(severity="H", code=c["code"], detail=c["origin"]) for c in conflicts],
+    )
+    checkpoint(root / "quality.json", report)
+    raise Blocked(report)
+
+
 def release(root, result, requirements):
     """Gate the actual winner (including fallback, keep and rollback), not the last attempt."""
     from .baseline import fingerprint, fingerprints
@@ -206,6 +272,13 @@ def release(root, result, requirements):
     review = load(folder / "review.json")
     video = load(folder / "video-review.json")
     admitted = load(root / "admitted.json")
+    if "source" in requirements["title"]:
+        from .intake import title_lock
+
+        lock = title_lock(load(root / "job.json"))
+        require((lock and lock["text"]) == requirements["title"]["expected"], "标题来源已改变")
+        require(protocol.matches(requirements, plan), "计划与任务协议不符")
+
     require(
         requirements["sources"] == admitted["hashes"] == fingerprints(admitted["bundle"])
         and state["baseline"] == digest([admitted["bundle"], admitted["hashes"]])
@@ -216,7 +289,8 @@ def release(root, result, requirements):
         and review == result["review"]
         and result["original"] == video["source"]["video_path"] == str(folder / "after.mp4")
         and result["drp"] == str(folder / "backup.drp")
-        and video["source"]["srt_path"] == admitted["bundle"]["srt"]
+        and video["source"]["srt_path"]
+        == protocol.sample_script(folder, plan, admitted["bundle"]["srt"])
         and {"after", "backup"} <= state["artifacts"].keys() <= {*BACKUPS, *RENDERS}
         and all(
             fingerprint(output(folder, name)) == identity
@@ -226,6 +300,10 @@ def release(root, result, requirements):
     )
     checkpoint(root / "requirements.json", requirements)
     report = evaluate(requirements, plan, state, video, review) | dict(cut=folder.name)
+    if plan["schema_version"] == "2.9":
+        objects = text_objects(plan, state, video, report["checks"])
+        checkpoint(folder / "object-evidence.json", objects)
+        report["text_objects"] = digest(objects)
     checkpoint(root / "quality.json", report)
     if report["decision"] != "manual_review_required":
         raise Blocked(report)

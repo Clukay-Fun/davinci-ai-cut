@@ -47,10 +47,14 @@ def context(folder, state):
     plan = load(folder / "edit-plan.json")
     require(digest(plan) == state["plan"], "计划被更改")
     tm = TimelineMap.from_dict(load(Path(bundle["timeline"])))
-    if plan.get("schema_version") in ("2.3", "2.4", "2.5", "2.6", "2.7", "2.8"):
+    if plan.get("schema_version") in ("2.3", "2.4", "2.5", "2.6", "2.7", "2.8", "2.9"):
         from .sequence import validate_sequence
 
         action = validate_sequence(plan, bundle, tm, state["run"], state["baseline"])
+        if plan["schema_version"] == "2.9":
+            from .protocol import verify_job
+
+            verify_job(folder.parent, bundle, hashes, tm, plan)
     elif plan.get("schema_version") == "2.2":
         from davinci_ai_cut.color_grade import validate_grades
 
@@ -116,7 +120,7 @@ def request_for(folder, state, bundle, tm, op):
     base = step in ("prepare", "before", "checkpoint")
     assigned = "rebind" if restored else "bind"
     project = restore if restored else state["project"]
-    composite = op.get("schema_version") in ("2.3", "2.4", "2.5", "2.6", "2.7", "2.8")
+    composite = op.get("schema_version") in ("2.3", "2.4", "2.5", "2.6", "2.7", "2.8", "2.9")
     captions = op.get("schema_version") == "2.1" or composite
     color = op.get("schema_version") == "2.2"
     control = op["operations"][0] if captions or color else op
@@ -421,10 +425,10 @@ def advance(folder, send=bridge.call):
             if (
                 step == "backup"
                 and ctx[-1].get("schema_version")
-                in ("2.1", "2.3", "2.4", "2.5", "2.6", "2.7", "2.8")
+                in ("2.1", "2.3", "2.4", "2.5", "2.6", "2.7", "2.8", "2.9")
                 and "source_picture" not in state.get("preview", {})
             ):
-                if ctx[-1]["schema_version"] in ("2.3", "2.4", "2.5", "2.6", "2.7", "2.8"):
+                if ctx[-1]["schema_version"] in ("2.3", "2.4", "2.5", "2.6", "2.7", "2.8", "2.9"):
                     from .sequence import preview
                 else:
                     from davinci_ai_cut.subtitle_style.evidence import preview
