@@ -101,14 +101,17 @@ def check_passes(req, plan, state, issue):
 
     from .driver import PROBES, passes
     from .protocol import readback_matches
+    from .repair_plan import controls as effective
 
     controls = req["visual"]["controls"]
+    allowed = effective(plan["intent"]) if plan["intent"].get("transfer") == controls else controls
+
     expected = passes(plan)
     if (
         plan["intent"].get("transfer") != controls
-        or plan["portrait"] != controls["portrait"]
+        or plan["portrait"] != allowed["portrait"]
         or plan["tracks"] != controls["track"]
-        or plan["moves"] != controls["moves"]
+        or plan["moves"] != allowed["moves"]
         or len(controls["segments"]) != len(req["spans"])
         or [(o["segment"], o["params"]) for o in plan["colors"]]
         != [(g["segment"], {k: g[k] for k in NEUTRAL}) for g in controls["grades"]]

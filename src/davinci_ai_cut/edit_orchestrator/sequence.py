@@ -18,6 +18,7 @@ def compose(bundle, tm, run, baseline, intent, track=None):
             "crop",
             "skin_fit",
             "transfer",
+            "assembly",
             "portrait",
             "test_portrait",
             "grades",
@@ -43,7 +44,11 @@ def compose(bundle, tm, run, baseline, intent, track=None):
 
         from davinci_ai_cut.subtitle_style.local import design as local_design
 
-        make = partial(local_design, speech="caption_source" in intent["protocol"])
+        make = partial(
+            local_design,
+            speech="caption_source" in intent["protocol"],
+            reflow_ids=intent.get("assembly", {}).get("reflow", []),
+        )
 
     plan = make(bundle, tm, run, baseline, intent["style"])
     if "sizes" in intent:
@@ -111,8 +116,9 @@ def compose(bundle, tm, run, baseline, intent, track=None):
     )
     if transfer is not None:
         from .adaptation import apply
+        from .repair_plan import controls
 
-        apply(plan, transfer, tm)
+        apply(plan, controls(intent), tm)
     if "skin_fit" in intent:
         require(intent["skin_fit"] == "zones.1" and "crop" in intent, "人像配准模式无效")
     if "crop" in intent:
@@ -127,6 +133,12 @@ def compose(bundle, tm, run, baseline, intent, track=None):
         grades = operations(tm, run, dict(grades=intent["grades"])) if intent.get("grades") else []
         plan.update(schema_version="2.4", portrait=portrait, colors=grades)
         skipped.extend(omitted)
+    if "assembly" in intent:
+        from .director import check_lower_margin
+        from .repair_plan import select
+
+        select(plan)
+        check_lower_margin(plan["operations"], tm)
     if "test_portrait" in intent:
         require(intent["test_portrait"] is True and plan.get("portrait"), "无可对照的人像效果")
         ranges = sorted((o["start"], o["end"]) for o in plan["portrait"])

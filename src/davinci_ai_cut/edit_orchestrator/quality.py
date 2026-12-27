@@ -61,6 +61,10 @@ def build_requirements(job, config, bundle, hashes, tm, profile, *, title=None):
         local=local,
         speech=speech,
     )
+    if "repair_protocol" in config:
+        from .repair_plan import VERSION
+
+        require(speech and config["repair_protocol"] == VERSION, "修订协议无效")
     params = profile["parameters"]
     expected = params["title"]
     extra = {}
@@ -96,6 +100,7 @@ def build_requirements(job, config, bundle, hashes, tm, profile, *, title=None):
         policy=POLICY,
         job=job,
         config=digest(config),
+        **({"repair_protocol": config["repair_protocol"]} if "repair_protocol" in config else {}),
         sources=hashes,
         origin=bundle["script_origin"],
         profile=config["style_profile"]["identity"],
@@ -306,6 +311,10 @@ def release(root, result, requirements):
     )
     checkpoint(root / "requirements.json", requirements)
     report = evaluate(requirements, plan, state, video, review) | dict(cut=folder.name)
+    if "repair_protocol" in requirements:
+        from . import transaction
+
+        transaction.gate(root, result, report)
     if plan["schema_version"] == "2.9":
         objects = text_objects(plan, state, video, report["checks"])
         checkpoint(folder / "object-evidence.json", objects)

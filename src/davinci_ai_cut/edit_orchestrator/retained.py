@@ -305,7 +305,12 @@ def assess(content, plan, issue):
     from davinci_ai_cut.subtitle_style.local import pages
 
     speech = content["speech"]
+    from .repair_plan import reflow
+
     expected, _ = pages(content, plan["style"])
+    expected = reflow(
+        content, expected, plan.get("intent", {}).get("assembly", {}).get("reflow", [])
+    )
     lookup = {c["index"]: c for c in expected}
     words = {w["id"]: w for w in content["tokens"]}
     seen = set()
