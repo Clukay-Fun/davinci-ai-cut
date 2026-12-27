@@ -1,5 +1,7 @@
 # 阶段 B 实施与验收计划
 
+[Tu 集成清单与新片准备](integration.md) · [首个复刻基准](reference-calibration.md#冻结范围) · [人工验收 4/4 与正式产品 0/12](acceptance.md)
+
 基线 [9c364cb](https://github.com/Clukay-Fun/davinci-ai-cut/commit/9c364cb126107e0a3d48cf3d50f9f081d72b9442) · [专项规则](../../../AGENTS.md#v20-阶段-b-专项规则) · [接口依据](../phase-a/development.md) · [进度、风险与人工检查表](acceptance.md)
 
 Astra 在独立分支连续交付。先提交规则与计划，随后在其上开发 feat/edit_orchestrator。后续 PR 只相对直接依赖分支提交差异，在 PR 中列明上游和基线 SHA。Tu 独立审查，合并另行授权。批准的四层职责保持独立，Python 持有进度与证据，模型只能提出结构化计划或审片意见。
@@ -43,9 +45,9 @@ Astra 在独立分支连续交付。先提交规则与计划，随后在其上�
 
 | 角色 | 参考项和取舍 |
 |---|---|
-| [导演](../../../skills/davinci-ai-director/SKILL.md) | Qiyas reels-edit-director、master-editor、reels-music-picker、motion-story-director 与 Agent Video Editor editing-videos。按信息目的选择表现，排除固定节拍和样片风格 |
+| [导演](../../../skills/davinci-ai-director/SKILL.md) | Qiyas reels-edit-director、master-editor、reels-music-picker、motion-story-director 与 Agent Video Editor editing-videos。按用户指定参考规范和当期内容选择表现，避免固定节拍和照搬旧稿 |
 | [工具](../../../skills/davinci-tool-control/SKILL.md) | Alex edit-davinci-video、render-davinci-video。把分轨、边界和出片检查绑定实际回读 |
 | [安全](../../../skills/davinci-project-safety/SKILL.md) | Alex smooth-davinci-audio-cuts、clean-davinci-dialogue。保护剪口与原始对白，禁自动修剪 |
 | [审片](../../../skills/davinci-review/SKILL.md) | Qiyas autonomous-director、rule-of-six-judge、grade-critic 与 editing-videos 的 review-checklist。区分事实和主观感受，缺证保留未验 |
 
-[参考样片驱动剪辑与偏帧回归](reference-style.md)是当前执行入口。保留[旧视觉协议与历史复验](visual-direction.md)供追溯。
+新任务从[参考样片驱动剪辑](reference-style.md)进入，校准及迁移边界见 [Style Profile 1.1](reference-calibration.md)。保留[旧视觉协议与历史复验](visual-direction.md)供追溯。
