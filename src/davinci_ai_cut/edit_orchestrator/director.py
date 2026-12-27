@@ -14,7 +14,7 @@ from davinci_ai_cut.visual_insert.assets import catalog
 from davinci_ai_cut.visual_insert.cards import SCHEMA as CARDS
 from davinci_ai_cut.visual_insert.cards import quote
 
-from .baseline import load, require
+from .baseline import load, require, verified_bytes
 from .model import Sample, ask, fields, many, number, string
 from .plan import _check, segments
 
@@ -99,7 +99,7 @@ def check_lower_margin(operations, tm):
             )
 
 
-def material(bundle, tm, config):
+def material(bundle, tm, config, hashes):
     shots = analyze(bundle, tm)
     samples = spread(
         [
@@ -116,12 +116,12 @@ def material(bundle, tm, config):
         9,
     )
     require(samples and len(samples) * 10 < segments(tm)[-1][1], "素材过短，拒绝密集发送")
-    report = load(Path(bundle["alignment"]))
+    report = load(Path(bundle["alignment"]), identity=hashes["alignment"])
     disputed = {d["line"] for d in report["differences"]}
     return dict(
         script_origin=bundle["script_origin"],
-        copy=Path(bundle["script"]).read_text("utf-8-sig"),
-        transcript=load(Path(bundle["transcript"]))["text"],
+        copy=verified_bytes(Path(bundle["script"]), hashes["script"]).decode("utf-8-sig"),
+        transcript=load(Path(bundle["transcript"]), identity=hashes["transcript"])["text"],
         fps=str(tm.fps),
         segments=segments(tm),
         safe_box=safe_box(tm),
@@ -199,7 +199,9 @@ def source_sample(folder, bundle, tm, data):
 
 
 def direct(folder, bundle, tm, config):
-    data = material(bundle, tm, config)
+    admitted = load(folder / "admitted.json")
+    require(admitted["bundle"] == bundle, "导演输入与准入不符")
+    data = material(bundle, tm, config, admitted["hashes"])
     sample = source_sample(folder, bundle, tm, data)
     error = ""
     for attempt in range(3):

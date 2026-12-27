@@ -147,10 +147,10 @@ def envelope(voice, tm, plan):
         speech.update(range(c["start"], c["end"]))
     flags = [i in speech for i in range(n)]
     # Bridge short pauses so gain doesn't pump within a sentence.
-    previous = -n
+    previous = None
     for i, flag in enumerate(flags):
         if flag:
-            if i - previous < tm.fps * 0.25:
+            if previous is not None and i - previous < tm.fps * 0.25:
                 flags[previous:i] = [True] * (i - previous)
             previous = i
     spans = []

@@ -255,11 +255,9 @@ local function run()
         out.exported=true
     elseif q.step=="restore" then
         local exists=named(pm:GetProjectListInCurrentFolder(),q.restore)
-        if not exists then
-            check(pm:ImportProject(q.drp,q.restore),"restore_failed")
-        else
-            check(q.reconcile,"restore_conflict")
-        end
+        -- A previous attempt does not prove ownership of a same-name project.
+        check(not exists,"restore_conflict")
+        check(pm:ImportProject(q.drp,q.restore),"restore_failed")
         check(named(pm:GetProjectListInCurrentFolder(),q.restore),"restore_missing")
         out.imported=q.restore
     else

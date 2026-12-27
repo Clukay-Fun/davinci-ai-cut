@@ -73,3 +73,17 @@ def test_headroom_and_unknown_motion_reject():
     assert cards(p, TM)[1][0]["reason"] == "headroom"
     with pytest.raises(ValueError):
         run(IMAGE | dict(script="unsafe"))
+
+
+def test_signed_chinese_and_fullwidth_amounts_stay_whole():
+    for amount, part in [
+        ("３０万元", "０万元"),
+        ("三十万元", "十万元"),
+        ("-30万元", "30万元"),
+        ("1.5万亿元", "1.5万"),
+        ("３，２００美元", "２００美元"),
+        ("负三十元", "三十元"),
+    ]:
+        cues = {1: dict(review=False, layers=[dict(text="合计" + amount)])}
+        assert quote(cues, dict(cue=1, text=amount))
+        assert not quote(cues, dict(cue=1, text=part))

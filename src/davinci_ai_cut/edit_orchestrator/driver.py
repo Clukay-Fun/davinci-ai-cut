@@ -61,6 +61,10 @@ def context(folder, state):
         action = validate_captions(plan, bundle, tm, state["run"], state["baseline"])
     else:
         action = validate(plan, state["run"], state["baseline"], tm)
+    if "sound_plan" in state:
+        from davinci_ai_cut.audio_mix.stage import verify_assets
+
+        verify_assets(folder, state)
     if action.get("cards"):
         from davinci_ai_cut.visual_insert.assets import stage as stage_art
 
@@ -236,7 +240,7 @@ def request_for(folder, state, bundle, tm, op):
             require(not path.is_symlink(), "备份路径包含链接")
             if path.exists():
                 require(
-                    state["attempt"] > 0 or state["status"] == "inflight",
+                    state["status"] == "inflight" and state["event"] == "intent",
                     "备份目标已存在，禁止覆盖",
                 )
                 verify_drp(path, q)
@@ -349,6 +353,8 @@ def pending_import(q, state):
 
 
 def advance(folder, send=bridge.call):
+    from davinci_ai_cut.audio_mix.stage import InsufficientHeadroom
+
     with writer():
         state = current(folder)
         step = state["phase"]
@@ -401,7 +407,15 @@ def advance(folder, send=bridge.call):
                 evidence["source_picture"] = baseline
                 context(folder, state)
                 save(folder, state, "checked_preview", preview=evidence)
-            q = request_for(folder, state, *ctx)
+            try:
+                q = request_for(folder, state, *ctx)
+            except InsufficientHeadroom as exc:
+                require(
+                    step == "mix" and state["status"] == "ready" and not state["attempt"],
+                    "无法确认混音预检状态",
+                )
+                save(folder, state, "mix_preflight_rejected", status="stopped", error=str(exc))
+                return state
             if step == "prepare" and "import_receipt" in state:
                 response = pending_import(q, state)
             else:
@@ -491,16 +505,31 @@ def advance(folder, send=bridge.call):
             save(folder, state, "wait", status="waiting", error=str(exc))
         except (ValueError, OSError, KeyError, TypeError, OverflowError, DavinciAiCutError) as exc:
             n = state["attempt"] + 1
+            conflict = step == "restore" and response.get("error") == "restore_conflict"
             save(
                 folder,
                 state,
                 "failed",
                 attempt=n,
-                status="stopped" if step == "done" or n > state["limit"] else "retry",
+                status="stopped" if conflict or step == "done" or n > state["limit"] else "retry",
                 error=str(exc),
                 partial=response,
             )
         return state
+
+
+def dry_only(state):
+    return (
+        state["phase"] == "mix"
+        and state.get("event") == "mix_preflight_rejected"
+        and state["status"] == "stopped"
+        and "sound_plan" not in state
+        and not state.get("job")
+        and not state.get("partial")
+        and not {"mix", "mixed"} & state["receipts"].keys()
+        and {"checkpoint", "after"} <= state["artifacts"].keys()
+        and state["receipts"]["after"]["render"] == "Complete"
+    )
 
 
 def authorize_switch(folder, send=bridge.call):
@@ -519,7 +548,9 @@ def authorize_switch(folder, send=bridge.call):
         and not old.get("job")
     )
     require(
-        rejected or (old["phase"] == "done" and old["status"] == "verified" and old.get("proof")),
+        rejected
+        or dry_only(old)
+        or (old["phase"] == "done" and old["status"] == "verified" and old.get("proof")),
         "前任务尚未完成",
     )
     last = (

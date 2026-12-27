@@ -81,6 +81,9 @@ def launch(root):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return status(root)
+        previous = status(root)
+        if previous["state"] in ("delivered", "stopped"):
+            return previous
         process = subprocess.Popen(
             [sys.executable, "-m", __spec__.name, "watch", str(root), str(fd)],
             stdin=subprocess.DEVNULL,
@@ -258,7 +261,9 @@ def execute(root, version, previous, bundle, intent, limit):
 
 
 def reduce_effects(state, intent):
-    """Only a finished rejected render can authorize a fresh reduced version."""
+    """Allow a proven local mix preflight failure or a completed rejected render."""
+    if driver.dry_only(state) and "sound" in intent:
+        return {k: v for k, v in intent.items() if k != "sound"}
     if (
         state["phase"] != "backup"
         or state["status"] != "stopped"

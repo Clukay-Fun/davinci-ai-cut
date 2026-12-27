@@ -4,7 +4,7 @@ from pathlib import Path
 
 from davinci_ai_cut.common.time_math import format_fraction
 
-from .baseline import fingerprint, load, require
+from .baseline import canonical, fingerprint, load, require
 from .store import current, publish
 
 
@@ -54,6 +54,14 @@ def execution_index(root, result, tm):
         *sorted(folder.glob("art-*.png")),
         *sorted(folder.glob("sound*-local.wav")),
     ]
+    if plan.get("sound"):
+        from davinci_ai_cut.audio_mix.stage import verify_assets
+
+        audio = verify_assets(folder, state)
+        require(
+            set(audio["files"]) == {p.name for p in folder.glob("sound*-local.wav")},
+            "交付分轨文件不完整",
+        )
     records = sorted(root.glob("event-??????.json"))
     events = [load(p) for p in records]
     admitted = load(root / "admitted.json")
@@ -122,13 +130,10 @@ def audit(root, result, tm):
     dest = root / "execution.json"
     if not dest.exists():
         publish(dest, index)
+    require(not dest.is_symlink(), "执行证据不能是链接")
     saved = load(dest)
-    require(
-        saved["version"] == index["version"]
-        and saved["media"] == index["media"]
-        and saved["job"] == index["job"]
-        and saved.get("listen_at_ms") == index["listen_at_ms"]
-        and saved.get("listening_map") == index["listening_map"],
-        "执行证据不符",
-    )
+    if "waits" in index:
+        # A supervisor restart may append wait events after the immutable snapshot.
+        index = index | dict(waits=index["waits"][: len(saved["waits"])])
+    require(canonical(saved) == canonical(index), "执行证据不符")
     return dest
