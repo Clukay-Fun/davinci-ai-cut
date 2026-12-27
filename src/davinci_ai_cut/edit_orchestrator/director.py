@@ -15,6 +15,7 @@ from davinci_ai_cut.visual_insert.cards import SCHEMA as CARDS
 from davinci_ai_cut.visual_insert.cards import quote
 
 from .baseline import load, require, verified_bytes
+from .intake import reference
 from .model import Sample, ask, fields, many, number, string
 from .plan import _check, segments
 
@@ -55,22 +56,76 @@ DIRECT = fields(
         32,
     ),
 )
-BRIEF = """自行导演一版以当期内容为依据的竖屏精剪。结合本期镜头、逐句实际朗读、停顿、
-明暗与信息层次，说明主要意图与省略依据。提供可调整的视觉参数，力度适中。
-第一格开始按 source_frames 对应原片。下发的 cues 以剪后毫秒计，段号从 0 开始。
-style 的字体从 Source Han Sans SC、Source Han Serif SC 中选，字重 Regular、Bold、Medium。
-size 以 Fusion 为准，单个汉字估宽为 0.56 × size × 1080 像素，请从 0.086 至 0.127 间选。
-y 为从下向上的中心比例。按下发的 safe_box（左上原点）留足双行、强调及阴影余量，\
-竖屏建议 0.28–0.31。focus 每句最多一个完整原词且不跨行，不拆数字、否定或单位。
-animated 为需逐字显示的句子编号数组。争议句一律静态无强调。色值写 #RRGGBB。
-grades 仅给需要调整的段落，斜率、偏移、幂均按 RGB 顺序。图层和动作可空。
-first、last 为同一保留段内含首尾的字幕编号。构图动作之间不重叠，ramp 为单边帧数。
-portrait 可按判断选 light、tone、soften，soften 最多 0.28。同种效果不得重叠。
-cards 可选 title、note、compare（两行）、image（至少 5 秒）。每行引用已经出现或当句
-的文案原词，写来源句号。仅 image 可有 asset，其余用空字符串。避免简单重复整条字幕。
-motion 中 underline 目标为图卡列表下标，dip 目标为左段号且 strength 不超过 0.42，
-outro 目标为最后一句编号且不超过 0.55。音乐、音效只选下发的可用 ID，无音乐则两项均为空。
-不要引用不存在的段号或编号。每条理由须简短单行。"""
+REFERENCE_DIRECT = fields(
+    **{k: v for k, v in DIRECT["properties"].items() if k != "style"},
+    style=fields(**{k: STYLE_REQUEST["properties"][k] for k in ("focus", "reason")}),
+)
+BRIEF = """把 style_profile 和已确定的 visual_design 落实到当期时间线，不另创视觉风格。
+只使用本期事实、文案、人物和授权素材。不得移植参考片标题、事例、署名、标识、网页、
+片尾口号或音乐。不能仿照参考片的剪口改动本期口播或时基。
+按 source_frames 对应原片抽帧。cues 以剪后毫秒计，保留段编号从 0 开始。
+style 只填写适配理由 reason 与 focus。字体、字号、配色、位置、轮廓和逐字规则由本机按样片确定。
+仅 semantic 或 last_word 模式可有 focus，每句一个完整原词且不跨行，zoom=1。
+active_word 由本机按真实时间自动追踪，focus 必须为空。争议句一律静态无强调。
+若 style_profile 存在 registered，moves、grades 和 portrait 必须为空，本机按同源配准值写入。
+grades 仅给有测量依据的段落，斜率、偏移、幂按 RGB 顺序。没有可靠差异不调色。
+framing.movement 不是 dynamic 时 moves 为空。first、last 为同一保留段内含首尾的字幕编号。
+构图动作之间不重叠，ramp 为单边帧数。无可靠证据时 portrait、motion 必须为空。
+portrait 可选 light、tone、soften，soften 最多 0.28。同种效果不得重叠。
+card_finish=none 时 cards 为空。未提供本期授权图必须省略图片，不拿文字卡替代。
+有全片标题时仅允许 type 轻量 compare，须为有信息增量的跨句对比，first=last=当前句编号，
+lines 两行依次引用同一保留段内前句与当句的简短原词，含完整金额单位和来源句号，
+只在可读完时出现。不加 underline。无全片主题时可选 title、note、compare、image。
+仅 image 可有 asset 且需至少 5 秒，其余用空字符串。颜色用 #RRGGBB，文字遵循样片。
+动效只用参考中有依据的类型，dip 目标为左段号且 strength 不超过 0.42，outro 目标为最后一句编号
+且不超过 0.55。音乐和音效只可选下发的本期已授权声音 ID。无音乐则两项都为空。
+无法适配的元素在 omissions 说明具体缺口，理由须简短单行。"""
+
+
+def reference_style(answers, spec, art, cues):
+    """Only caption emphasis can be selected per cue. All other style comes from the profile."""
+    text = spec["parameters"]["subtitles"]
+    focus = answers["focus"]
+    emphasis = text["emphasis"]
+    eligible = {cue["id"]: cue for cue in cues if not cue["review"]}
+    for word in focus:
+        cue = eligible.get(word["cue"])
+        require(
+            cue and word["zoom"] == 1 and emphasis in ("semantic", "last_word"),
+            "强调词与样片或当期证据不符",
+        )
+        if emphasis == "last_word":
+            require(cue["text"].endswith(word["word"]), "样片只强调末词")
+    bounds = STYLE_REQUEST["properties"]
+
+    def fit(name, value):
+        return round(max(bounds[name]["minimum"], min(value, bounds[name]["maximum"])), 6)
+
+    progressive = text["reveal"] == "progressive"
+    style = dict(
+        **answers,
+        **art["subtitle"],
+        accent=text["accent"],
+        size=fit("size", text["glyph_height"] / 0.30),
+        y=fit("y", text["center_y"]),
+        plate=0,
+        stroke=0.027 if text["outline"] == "dark" else 0.005,
+        shadow=int(text["shadow"]),
+        animated=list(eligible) if progressive else [],
+    )
+    if printing := spec.get("typography"):
+        settings = printing["subtitle"]
+        style.update(
+            size=settings["size"],
+            spacing=settings["spacing"],
+            stroke=settings["stroke"],
+            shadow=settings["shadow"],
+        )
+    if emphasis == "active_word" and progressive:
+        if spec.get("cue_fit"):
+            style["cue_fit"] = spec["cue_fit"]
+        style["tracking"] = "active_word"
+    return style
 
 
 def spread(values, n):
@@ -144,16 +199,35 @@ def material(bundle, tm, config, hashes):
         images=list(catalog(config["images"])),
         sounds={k: v["role"] for k, v in config["audio"].items() if v.get("approved") is True},
         preferences=config["preferences"],
+        style_profile=reference(config),
+        profile_sha256=config["style_profile"]["identity"]["sha256"],
     )
 
 
-def translate(answer, bundle, tm, config):
+def translate(answer, bundle, tm, config, art, data):
+    _check(answer, REFERENCE_DIRECT)
+    profile = data["style_profile"]
+    require(art["profile_sha256"] == data["profile_sha256"], "样片适配身份不符")
+    require(
+        profile["parameters"]["framing"]["movement"] == "dynamic" or not answer["moves"],
+        "样片未核实动态构图，禁止自行推近",
+    )
+    require(art["card_finish"] != "none" or not answer["cards"], "样片没有可用图卡位置")
+    style = reference_style(answer["style"], profile, art, data["cues"])
+    answer = answer | dict(style=style)
     _check(answer, DIRECT)
     intent = {k: answer[k] for k in ("style", "moves", "cards", "portrait", "motion")}
+    intent["art"] = art
     intent["images"] = config["images"]
     grades = [g for g in answer["grades"] if any(g[k] != v for k, v in NEUTRAL.items())]
     intent["grades"] = grades
     ops = design(bundle, tm, "check", "check", answer["style"])["operations"]
+    degraded = []
+    if profile.get("registered"):
+        from davinci_ai_cut.reference_style.calibration import bind
+
+        intent["portrait"] = list(intent["portrait"])
+        degraded.extend(bind(intent, profile, tm, ops))
     check_lower_margin(ops, tm)
     cues = {c["cue"]: c for c in ops}
     for highlight in intent["style"]["focus"]:
@@ -161,7 +235,6 @@ def translate(answer, bundle, tm, config):
             quote(cues, dict(cue=highlight["cue"], text=highlight["word"])),
             "强调词分割金额、否定或引用了待核句",
         )
-    degraded = []
     if answer["music"]:
         layer = dict(
             mode="licensed",
@@ -203,6 +276,17 @@ def direct(folder, bundle, tm, config):
     require(admitted["bundle"] == bundle, "导演输入与准入不符")
     data = material(bundle, tm, config, admitted["hashes"])
     sample = source_sample(folder, bundle, tm, data)
+    from .visual import direct_art
+
+    art, design_attempt = direct_art(
+        folder,
+        data,
+        sample,
+        config.get("require_title", False),
+        tm,
+        config["direction_schema"],
+    )
+    data = dict(data, visual_design=art)
     error = ""
     for attempt in range(3):
         try:
@@ -211,14 +295,14 @@ def direct(folder, bundle, tm, config):
                 "ai-director",
                 BRIEF,
                 data | dict(validation_error=error),
-                DIRECT,
+                REFERENCE_DIRECT,
                 [sample],
             )
-            result = translate(answer, bundle, tm, config)
+            result = translate(answer, bundle, tm, config, art, data)
             from .sequence import compose
 
             compose(bundle, tm, "validation", "validation", result["intent"])
-            return result | dict(attempt=attempt)
+            return result | dict(attempt=attempt, design_attempt=design_attempt)
         except (ValueError, KeyError, TypeError) as e:
             if attempt == 2:
                 raise

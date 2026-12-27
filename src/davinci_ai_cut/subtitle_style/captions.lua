@@ -1,3 +1,17 @@
+-- An inactive draft clip can acquire an empty Fusion shell during a page switch.
+-- Only inspect it on the already bound Edit timeline. Never export this shell.
+local function passthrough(item)
+    if item:GetFusionCompCount()~=1 then return false end
+    local comp=check(item:GetFusionCompByIndex(1),"inactive_comp")
+    local required={MediaIn1="MediaIn",MediaOut1="MediaOut",Left="AudioDisplay",Right="AudioDisplay"}
+    for _,n in pairs(comp:GetToolList(false)) do
+        if not required[n.Name] or required[n.Name]~=n.ID then return false end
+        required[n.Name]=nil
+    end
+    if next(required) then return false end
+    local port=comp:FindTool("MediaOut1").Input:GetConnectedOutput()
+    return port and port:GetTool().Name=="MediaIn1"
+end
 -- Called only after the full source, timeline and object snapshot has matched.
 local function captions(timeline)
     local style=q.style
@@ -5,6 +19,7 @@ local function captions(timeline)
     local create=q.step=="apply"
     local change=q.step=="bypass"
     local prefix="Caption"..q.run:sub(1,8)
+    out.registered=0
     out.motion=0
     out.cards=0
     out.portraits=0
@@ -34,7 +49,9 @@ local function captions(timeline)
         check(not new or create,"missing_comp")
         local comp
         local activate=new or (change and (function()
-            if q.testPortrait or q.replaceImage then return false end
+            -- A full-length Theme is the current item on V2. The verified V1
+            -- composition is already bound. Do not enter the overlaid title.
+            if q.headline or q.testPortrait or q.replaceImage then return false end
             for _,row in ipairs(rows) do if row.cue==style.revision.cue then return true end end
             return false
         end)())
@@ -58,6 +75,28 @@ local function captions(timeline)
         check(info.COMPN_RenderEnd+1==span[2]+offset,"comp_span")
         local function name(r,j)
             return prefix.."C"..r.cue.."L"..j
+        end
+        local function frameLayer(chain,node)
+            if not q.crop then return chain end
+            local id="Framing"..q.run:sub(1,8)
+            local c=q.crop
+            local x,y=0.5+c.x,0.5+c.y
+            if node then
+                local n=node("Transform",id,1)
+                n.Input=chain.Output
+                n.Size=c.scale
+                n.Center={x,y}
+                return n
+            end
+            local n=check(comp:FindTool(id),"missing_fit")
+            check(n.Input:GetConnectedOutput():GetTool().Name==chain,"fit_input")
+            for _,at in ipairs({info.COMPN_RenderStart,info.COMPN_RenderEnd}) do
+                local center=n:GetInput("Center",at)
+                local pivot=n:GetInput("Pivot",at)
+                check(same(pivot[1],0.5) and same(pivot[2],0.5) and same(center[1],x) and same(center[2],y) and same(n:GetInput("Size",at),c.scale),"fit_layout")
+            end
+            out.registered=out.registered+1
+            return id
         end
         local function draw()
             local input=check(comp:FindTool("MediaIn1"),"missing_input")
@@ -85,6 +124,22 @@ local function captions(timeline)
                 col=col+2
                 chain=n
             end
+            local function text(id,v,ink,accent)
+                local n=node("TextPlus",id.."Text",-1)
+                n.Font=style.font
+                n.Style=style.face
+                n.StyledText=v.text
+                n.Center={v.x,v.y}
+                n.Enabled2=accent and 0 or 1
+                n.Enabled3=not accent and style.shadow>0 and 1 or 0
+                color(n,ink)
+                if v.zoom>1 then
+                    spline(n,"Size",{[v.start]=v.size,[v.start+2]=v.size*v.zoom,[v.start+5]=v.size})
+                else n.Size=v.size end
+                return n
+            end
+            chain=frameLayer(chain,node)
+            if q.crop then col=col+2 end
             for _,m in ipairs(moves) do
                 chain=moveLayer(m,node,comp,chain,offset,spline)
                 col=col+2
@@ -128,28 +183,24 @@ local function captions(timeline)
                 end
                 for j,v in ipairs(row.layers) do
                     local id=name(row,j)
-                    local n=node("TextPlus",id.."Text",-1)
-                    n.Font=style.font
-                    n.Style=style.face
-                    n.StyledText=v.text
-                    n.Center={v.x,v.y}
-                    n.Enabled2=1
-                    n.Enabled3=style.shadow>0 and 1 or 0
-                    color(n,v.fill)
-                    if v.zoom>1 then
-                        spline(n,"Size",{[v.start]=v.size,[v.start+2]=v.size*v.zoom,[v.start+5]=v.size})
-                    else n.Size=v.size end
+                    local n=text(id,v,v.fill,false)
+                    local starts,ends={},{}
                     if #v.reveal>0 then
-                        local keys={}
-                        local prev=0
+                        local left,right=0,0
                         for _,p in ipairs(v.reveal) do
-                            keys[p[1]-1]=prev
-                            keys[p[1]]=p[2]
-                            prev=p[2]
+                            starts[p[1]-1],ends[p[1]-1]=left,right
+                            left,right=right,p[2]
+                            starts[p[1]],ends[p[1]]=left,right
                         end
-                        spline(n,"End",keys)
+                        spline(n,"End",ends)
                     end
                     overlay(n,id,v.start,row["end"])
+                    if v.active_end then
+                        local active=text(id.."Active",v,style.accent,true)
+                        spline(active,"Start",starts)
+                        spline(active,"End",ends)
+                        overlay(active,id.."Active",v.start,v.active_end)
+                    end
                 end
             end
             output.Input=chain.Output
@@ -166,7 +217,7 @@ local function captions(timeline)
             check(loaded,"activate_comp")
             comp=item:GetFusionCompByIndex(1)
         end
-        local chain="MediaIn1"
+        local chain=frameLayer("MediaIn1",nil)
         for _,m in ipairs(moves) do
             chain=moveLayer(m,nil,comp,chain,offset)
         end
@@ -195,7 +246,7 @@ local function captions(timeline)
                 local n=check(comp:FindTool(id.."Text"),"missing_text")
                 gate(id,n.Name,v.start,row["end"])
                 local at=v.start+offset
-                if q.exportDir then
+                if q.exportDir and not q.printing then
                     n:SetInput("Thickness2",style.stroke)
                     n:SetInput("Red2",0.012)
                     n:SetInput("Green2",0.018)
@@ -205,7 +256,9 @@ local function captions(timeline)
                         n:SetInput("SoftnessY3",style.shadow)
                     end
                 end
-                if q.step~="apply" then
+                if q.printing and q.step~="apply" then
+                    finishText(n,q.printing.subtitle,q.exportDir,at,false)
+                elseif q.step~="apply" then
                     check(same(n:GetInput("Thickness2",at),style.stroke) and same(n:GetInput("Red2",at),0.012) and same(n:GetInput("Green2",at),0.018) and same(n:GetInput("Blue2",at),0.03),"stroke")
                     if style.shadow>0 then check(same(n:GetInput("SoftnessX3",at),style.shadow) and same(n:GetInput("SoftnessY3",at),style.shadow),"shadow") end
                 end
@@ -221,6 +274,29 @@ local function captions(timeline)
                     if change and verifyColor(n,at,v.fill) then color(n,expected) end
                 end
                 check(verifyColor(n,at,expected),"fill")
+                if v.active_end then
+                    local active=check(comp:FindTool(id.."ActiveText"),"missing_active_word")
+                    if q.printing and q.step~="apply" then finishText(active,q.printing.subtitle,q.exportDir,at,true) end
+                    gate(id.."Active",active.Name,v.start,v.active_end)
+                    local function verifyWord(f,left,right)
+                        local t=f+offset
+                        check(same(active:GetInput("Start",t),left) and same(active:GetInput("End",t),right) and same(n:GetInput("End",t),right),"active_window")
+                        check(verifyColor(active,t,style.accent),"active_color")
+                    end
+                    for _,t in ipairs({at,v.active_end-1+offset}) do
+                        local pos=active:GetInput("Center",t)
+                        local base=n:GetInput("Center",t)
+                        check(active:GetInput("StyledText",t)==v.text and active:GetInput("Font",t)==style.font and active:GetInput("Style",t)==style.face,"active_copy")
+                        check(same(active:GetInput("Size",t),v.size) and same(pos[1],v.x) and same(pos[2],v.y) and same(base[1],v.x) and same(base[2],v.y),"active_layout")
+                    end
+                    local left,right=0,0
+                    for _,p in ipairs(v.reveal) do
+                        if p[1]>v.start then verifyWord(p[1]-1,left,right) end
+                        left,right=right,p[2]
+                        verifyWord(p[1],left,right)
+                    end
+                    verifyWord(v.active_end-1,left,right)
+                end
                 out.layers=out.layers+1
             end
             out.captions=out.captions+1
@@ -246,6 +322,11 @@ local function captions(timeline)
         end
         local animated=false
         for _,m in ipairs(q.motion or {}) do if m.segment==i-1 then animated=true end end
-        if animated or #rows>0 or #moves>0 or #portraits>0 then segment(i,rows,moves,portraits) else check(clips[i]:GetFusionCompCount()==0,"foreign_layer") end
+        if q.crop or animated or #rows>0 or #moves>0 or #portraits>0 then
+            segment(i,rows,moves,portraits)
+        elseif clips[i]:GetFusionCompCount()~=0 then
+            check(q.headline and q.step=="materialize" and q.exportDir and not q.importDir and identity(timeline)==q.draft and passthrough(clips[i]),"foreign_layer")
+            out.emptyDraft=(out.emptyDraft or 0)+1
+        end
     end
 end

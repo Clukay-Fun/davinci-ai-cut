@@ -1,5 +1,7 @@
 # 阶段 B 实施与验收计划
 
+[Tu 集成清单与新片准备](integration.md) · [首个复刻基准](reference-calibration.md#冻结范围) · [人工验收 4/4 与正式产品 0/12](acceptance.md)
+
 基线 [9c364cb](https://github.com/Clukay-Fun/davinci-ai-cut/commit/9c364cb126107e0a3d48cf3d50f9f081d72b9442) · [专项规则](../../../AGENTS.md#v20-阶段-b-专项规则) · [接口依据](../phase-a/development.md) · [进度、风险与人工检查表](acceptance.md)
 
 Astra 在独立分支连续交付。先提交规则与计划，随后在其上开发 feat/edit_orchestrator。后续 PR 只相对直接依赖分支提交差异，在 PR 中列明上游和基线 SHA。Tu 独立审查，合并另行授权。批准的四层职责保持独立，Python 持有进度与证据，模型只能提出结构化计划或审片意见。
@@ -17,9 +19,11 @@ Astra 在独立分支连续交付。先提交规则与计划，随后在其上�
 
 [本机启动、运行边界与证据位置](16-b.md) · [实测进度](acceptance.md)
 
-通过 16-A 后，独立本机工作进程接管原片、拍摄原文与授权清单，持久化后返回任务 ID。支持查询、暂停等待条件和安全续作。无缓存则调用 V1 公共入口。使用已登录的 Codex CLI，先以无敏感内容验证禁用工具、目录隔离、结构化输出和分离上下文。不得转移到其他服务。调用受限或证据不足须如实报告。
+通过 16-A 后，独立本机工作进程接管原片、拍摄原文、用户指定样片的 Style Profile 与授权清单，持久化后返回任务 ID。支持查询、暂停等待条件和安全续作。无缓存则调用 V1 公共入口。使用已登录的 Codex CLI，先以无敏感内容验证禁用工具、目录隔离、结构化输出和分离上下文。不得转移到其他服务。调用受限或证据不足须如实报告。
 
-自动启动或验证前台 Resolve，安全时切换，独立准备当期工程、媒体和时间线，按白名单用 GUI 触发内部 Lua。单写入者依次落实构图、调色、人像、文字、图形、动效和声音。独立审片先看实际预览采样，再比意图，输出版本、区间、对象、证据、置信度、影响和未覆盖处。导演定点修订，最多两轮，效果变差回退。保存 DRP、媒体字体清单、双预览、执行、审片与修订报告。
+按[第 02 项参考样片风格迁移](../phase-a/acceptance.md#02-参考样片风格迁移)和[交接规范](../phase-a/development.md#参考样片与新片的交接)，全片风格依据已核实的样片规范。导演针对新片判断字幕强调、图卡必要性、动态构图和转场。计划和报告须说明取舍、无法迁移的原因及实际差异。
+
+自动启动或验证前台 Resolve，安全时切换，独立准备当期工程、媒体和时间线，按白名单用 GUI 触发内部 Lua。单写入者依次落实构图、调色、人像、文字、图形、动效和声音。独立审片对照样片规范、当期内容和实际预览采样，输出版本、区间、对象、证据、置信度、影响和未覆盖处。导演定点修订，最多两轮，效果变差回退。保存 Style Profile、Edit Plan、DRP、媒体字体清单、双预览、执行、审片与修订报告。
 
 用不同题材的新片和独立文案，在无预置工程或当期媒体时提交，关闭发起聊天。Mac 保持运行、登录、解锁和必要网络。测试锁屏、外部未存、渲染、状态未知时等待与恢复，以及限额、过期回执、重复请求、崩溃、零修改、局部修订和上限。只有从接管至交付零人工接力、故障恢复不重写且有独立审片实证才通过。首版第 12 项依赖本里程碑。
 
@@ -43,7 +47,9 @@ Astra 在独立分支连续交付。先提交规则与计划，随后在其上�
 
 | 角色 | 参考项和取舍 |
 |---|---|
-| [导演](../../../skills/davinci-ai-director/SKILL.md) | Qiyas reels-edit-director、master-editor、reels-music-picker、motion-story-director 与 Agent Video Editor editing-videos。按信息目的选择表现，排除固定节拍和样片风格 |
+| [导演](../../../skills/davinci-ai-director/SKILL.md) | Qiyas reels-edit-director、master-editor、reels-music-picker、motion-story-director 与 Agent Video Editor editing-videos。按用户指定参考规范和当期内容选择表现，避免固定节拍和照搬旧稿 |
 | [工具](../../../skills/davinci-tool-control/SKILL.md) | Alex edit-davinci-video、render-davinci-video。把分轨、边界和出片检查绑定实际回读 |
 | [安全](../../../skills/davinci-project-safety/SKILL.md) | Alex smooth-davinci-audio-cuts、clean-davinci-dialogue。保护剪口与原始对白，禁自动修剪 |
 | [审片](../../../skills/davinci-review/SKILL.md) | Qiyas autonomous-director、rule-of-six-judge、grade-critic 与 editing-videos 的 review-checklist。区分事实和主观感受，缺证保留未验 |
+
+新任务从[参考样片驱动剪辑](reference-style.md)进入，校准及迁移边界见 [Style Profile 1.1](reference-calibration.md)。保留[旧视觉协议与历史复验](visual-direction.md)供追溯。

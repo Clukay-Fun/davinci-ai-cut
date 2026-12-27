@@ -11,7 +11,7 @@ from pathlib import Path
 
 from . import bridge, driver
 from .baseline import canonical, digest, load, require
-from .intake import options, prepare
+from .intake import options, prepare, reference
 from .store import admission, current, private, publish, records, submit, writer
 
 
@@ -292,6 +292,7 @@ def run(root):
 
     config = load(root / "job.json")
     require(config["allow_model"] is True, "缺少模型授权")
+    reference(config)
     record(root, "intake")
     bundle, tm = prepare(root, config)
     record(root, "direct")
@@ -305,12 +306,37 @@ def run(root):
     attempt = selection["attempt"]
     require(type(attempt) is int and 0 <= attempt < 3, "导演重试记录无效")
     trace = load(root / f"director-{attempt}.json")
+    from .director import BRIEF, REFERENCE_DIRECT, material
+    from .model import ask
+    from .visual import direct_art
+
+    require("design_attempt" in selection, "无样片适配记录，不能复用旧导演结果")
+    admitted = load(root / "admitted.json")
+    data = material(bundle, tm, config, admitted["hashes"])
+    sample = source_sample(root, bundle, tm, data)
+    art, design_attempt = direct_art(
+        root, data, sample, config["require_title"], tm, config["direction_schema"]
+    )
+    metadata = dict(attempt=attempt, design_attempt=design_attempt)
+    expected = data | dict(visual_design=art, validation_error=trace["data"]["validation_error"])
+    require(
+        trace["data"] == expected and selection["design_attempt"] == design_attempt,
+        "样片适配与逐段决策不符",
+    )
+    ask(
+        root / f"director-{attempt}.json",
+        "ai-director",
+        BRIEF,
+        expected,
+        REFERENCE_DIRECT,
+        [sample],
+    )
     require(
         trace["role"] == "ai-director"
         and trace["response"]["ticket"] == trace["ticket"]
-        and trace["evidence"] == [source_sample(root, bundle, tm, trace["data"]).evidence()]
+        and trace["evidence"] == [sample.evidence()]
         and selection
-        == translate(trace["response"]["result"], bundle, tm, config) | dict(attempt=attempt),
+        == translate(trace["response"]["result"], bundle, tm, config, art, data) | metadata,
         "导演版本冲突",
     )
     previous = Path(config["previous"]) if config["previous"] else None
@@ -344,15 +370,36 @@ def run(root):
         first = execute(root, "safe", failed, bundle, fallback, config["retries"])
     from .review import finish
 
-    result = finish(root, first, bundle, tm, selection, config["retries"], execute, record)
-    from .handoff import audit
+    result = finish(
+        root,
+        first,
+        bundle,
+        tm,
+        selection,
+        config["retries"],
+        execute,
+        record,
+        style_profile=reference(config),
+    )
+    from .handoff import audit, write_brief
 
+    require(reference(config) == data["style_profile"], "Style Profile 在执行期间发生变化")
+    result["style_profile"] = config["style_profile"]["identity"]
     audit(root, result, tm)
     report = root / "delivery.json"
     if not report.exists():
         publish(report, result)
+    require(not report.is_symlink(), "交付记录不可为链接")
     require(load(report) == result, "交付记录与当前产物冲突")
-    record(root, "delivered", cut=result["cut"], project=result["project"], report=str(report))
+    brief = write_brief(root, result)
+    record(
+        root,
+        "delivered",
+        cut=result["cut"],
+        project=result["project"],
+        report=str(report),
+        brief=str(brief),
+    )
 
 
 if __name__ == "__main__":

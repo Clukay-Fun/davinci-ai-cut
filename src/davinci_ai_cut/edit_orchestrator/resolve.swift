@@ -404,6 +404,11 @@ if args[1] == "call" {
   let src = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent(
     "control.lua")
   var program = try String(contentsOf: src, encoding: .utf8)
+  if q["headline"] != nil {
+    let file = src.deletingLastPathComponent().appendingPathComponent("headline.lua")
+    program = program.replacingOccurrences(
+      of: "--@headline", with: try String(contentsOf: file, encoding: .utf8))
+  }
   if q["captions"] != nil {
     let file = src.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(
       "subtitle_style/captions.lua")

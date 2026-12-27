@@ -2,7 +2,7 @@
 
 from davinci_ai_cut.edit_orchestrator.baseline import require
 from davinci_ai_cut.edit_orchestrator.verify import decoded_audio
-from davinci_ai_cut.subtitle_style.evidence import ABOVE, W, _count, _diff, _read
+from davinci_ai_cut.subtitle_style.evidence import ABOVE, W, _bounds, _count, _diff, _read
 
 
 def visible(a, b, frames, cards):
@@ -16,7 +16,13 @@ def visible(a, b, frames, cards):
                 continue
             item = active[f]
             row = results[item["id"]]
-            if _count(frame, (10, 17, W - 10, 57)) > 750:
+            if item.get("finish") == "type":
+                present = all(
+                    _count(frame, _bounds(line | dict(zoom=1))) >= 10 for line in item["lines"]
+                )
+            else:
+                present = _count(frame, (10, 17, W - 10, 57)) > 750
+            if present:
                 if row["first"] is None:
                     row["first"] = f
                 row["last"] = f

@@ -49,9 +49,14 @@ def execution_index(root, result, tm):
     folder = root / result["cut"]
     state = current(folder)
     plan = load(folder / "edit-plan.json")
+    if plan.get("headlines"):
+        from .headline import verify_carrier
+
+        verify_carrier(folder, plan)
     assets = [
         *sorted((folder / "media").iterdir()),
         *sorted(folder.glob("art-*.png")),
+        *sorted(folder.glob("theme-alpha.mov")),
         *sorted(folder.glob("sound*-local.wav")),
     ]
     if plan.get("sound"):
@@ -74,6 +79,7 @@ def execution_index(root, result, tm):
     )
     return dict(
         job=events[0]["job"],
+        **({"style_profile": result["style_profile"]} if "style_profile" in result else {}),
         started=events[0]["started"],
         project=state["project"],
         version=state["plan"],
@@ -136,4 +142,57 @@ def audit(root, result, tm):
         # A supervisor restart may append wait events after the immutable snapshot.
         index = index | dict(waits=index["waits"][: len(saved["waits"])])
     require(canonical(saved) == canonical(index), "执行证据不符")
+    return dest
+
+
+def deliver_profile(root, identity):
+    """Keep the exact local specification with the cut. Never replace an existing report."""
+    from .baseline import verified_bytes
+    from .store import publish_text
+
+    profile = root / "style-profile.json"
+    if not profile.exists() and not profile.is_symlink():
+        binding = load(root / "job.json")["style_profile"]
+        require(binding["identity"] == identity, "样片规范与任务不符")
+        data = verified_bytes(Path(binding["path"]), identity)
+        publish_text(profile, data.decode("utf-8"))
+    verified_bytes(profile, identity)
+    return profile.name
+
+
+def write_brief(root, result):
+    """Plain local handoff. Keep filenames relative and preserve detailed JSON separately."""
+    from .store import publish_text
+
+    folder = result["cut"]
+    index = load(root / "execution.json")
+    require(index["version"] == result["plan"], "交付摘要与执行版本不符")
+    lines = [
+        f"精剪交付 · {result['plan'][:12]}",
+        f"纯口播　{folder}/after.mp4",
+        f"混音版　{folder}/mixed.mp4" if result["mixed"] else "混音版　未生成",
+        f"原生工程　{folder}/backup.drp　打开 Preview 时间线",
+        f"请保留 {folder} 目录及以下关联文件",
+        *[f"  {m['relative']}" for m in index["media"]],
+        "",
+        f"画面 {result['proof']['frames']} 帧，自动检查提示 {len(index['issues'])} 项，"
+        f"降级或省略 {len(result['degraded'])} 项。",
+        f"独立审片建议 {result['review']['verdict']}，详见 {folder}/review.json。",
+        "待人工复核　" + "、".join(result["pending"]),
+    ]
+    if "style_profile" in result:
+        require(index["style_profile"] == result["style_profile"], "样片规范摘要冲突")
+        profile = deliver_profile(root, result["style_profile"])
+        lines.insert(1, f"样片规范　{profile}　SHA-256 {index['style_profile']['sha256']}")
+        lines.append(
+            "AI 对成片抽帧与参考参数的意见（仅供复核）　"
+            + result["review"]["verification"]["fidelity"]
+        )
+        lines.append("抽帧差异　" + result["review"]["verification"]["differences"])
+        lines.append("未验范围　" + result["review"]["unseen"])
+    dest = root / "delivery.txt"
+    text = "\n".join(lines) + "\n"
+    if not dest.exists() and not dest.is_symlink():
+        publish_text(dest, text)
+    require(not dest.is_symlink() and dest.read_bytes() == text.encode(), "交付摘要冲突")
     return dest

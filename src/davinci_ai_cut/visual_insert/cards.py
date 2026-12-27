@@ -5,7 +5,7 @@ from pathlib import Path
 
 from davinci_ai_cut.edit_orchestrator.baseline import load, require
 from davinci_ai_cut.edit_orchestrator.plan import _check
-from davinci_ai_cut.subtitle_style.captions import text_width
+from davinci_ai_cut.subtitle_style.captions import advance_width, text_width
 
 from .assets import catalog
 
@@ -46,6 +46,61 @@ def luminance(color):
     )
 
 
+def _theme_pair(plan, cues, card, index, boxes):
+    """Fit two distinct facts in the unoccupied strip between the actor and title."""
+    art = plan["intent"]["art"]
+    if (
+        art["card_finish"] != "type"
+        or card["kind"] != "compare"
+        or card["first"] != card["last"]
+        or any(
+            op["kind"] == "underline" and op["target"] == index
+            for op in plan["intent"].get("motion", ())
+        )
+    ):
+        return None, "theme_conflict"
+    prior, current = card["lines"]
+    cue = cues[card["first"]]
+    before = cues[prior["cue"]]
+    if (
+        current["cue"] != card["first"]
+        or before["end"] > cue["start"]
+        or before["segment"] != cue["segment"]
+    ):
+        return None, "comparison_sources"
+    title = "".join(p["text"] for line in art["title"] for p in line["fragments"])
+    if prior["text"] in title:
+        return None, "redundant_copy"
+    # Fusion y increases upwards. Reserve hair above every sampled face and the
+    # complete subtitle band, including animated scale, before fitting the row.
+    lower = max(b[3] + 0.67 * (b[3] - b[1]) for b in boxes)
+    for layer in cue["layers"]:
+        lower = max(lower, layer["y"] + 0.38 * layer["size"] * layer["zoom"] + 0.01)
+    upper = min(line["y"] - 0.38 * line["size"] for line in art["title"])
+    surface = art.get("surface", {})
+    if surface.get("shape") == "band" and surface["opacity"] > 0:
+        from davinci_ai_cut.edit_orchestrator.visual import BAND_HEIGHT
+
+        upper = min(upper, surface["center_y"] - BAND_HEIGHT / 2)
+    gap = 0.066
+    size = min(
+        0.089,
+        (upper - lower - 0.024) / 0.76,
+        (0.76 - gap) / sum(advance_width(line["text"], 1) for line in card["lines"]),
+    )
+    if size < 0.07:
+        return None, "theme_space"
+    # Separate Text+ nodes leave both quoted values independently editable.
+    size = round(size, 6)
+    y = round((lower + upper) / 2, 6)
+    w0, w1 = (advance_width(line["text"], size) for line in card["lines"])
+    left, right = 0.5 - (gap + w1) / 2, 0.5 + (gap + w0) / 2
+    return [
+        dict(prior, size=size, x=round(left, 6), y=y),
+        dict(current, size=size, x=round(right, 6), y=y),
+    ], None
+
+
 def cards(plan, tm):
     intent = plan["intent"]
     request = intent["cards"]
@@ -74,13 +129,33 @@ def cards(plan, tm):
         if any(not quote(cues, line) or line["cue"] > v["first"] for line in lines):
             skipped.append(skipped_row | dict(reason="unsupported_quote"))
             continue
+        finish = intent.get("art", {}).get("card_finish")
+        if finish and not illustration:
+            spoken = [
+                "".join(layer["text"] for layer in cue["layers"]).replace(" ", "")
+                for cue in cues.values()
+                if a < cue["end"] and b > cue["start"]
+            ]
+            quotes = [line["text"].replace(" ", "") for line in lines]
+            # An extra text layer must bring a new relation or a prior fact.
+            if (
+                not v["reason"].strip()
+                or len(set(quotes)) != len(quotes)
+                or any(all(q in sentence for q in quotes) for sentence in spoken)
+                or any(q in spoken for q in quotes)
+            ):
+                skipped.append(skipped_row | dict(reason="redundant_copy"))
+                continue
         if illustration:
             if b - a < round(5 * tm.fps):
                 skipped.append(skipped_row | dict(reason="still_handle"))
                 continue
             b = a + round(5 * tm.fps)
+        themed = bool(intent.get("art", {}).get("title"))
         boxes = [box for f, box in plan["screen"].items() if a <= int(f) < b]
-        if not boxes or any(not box or box[3] + 0.67 * (box[3] - box[1]) > 0.757 for box in boxes):
+        if not boxes or any(
+            not box or (not themed and box[3] + 0.67 * (box[3] - box[1]) > 0.757) for box in boxes
+        ):
             skipped.append(skipped_row | dict(reason="headroom"))
             continue
         if any(a < op["end"] and b > op["start"] for op in result):
@@ -99,8 +174,15 @@ def cards(plan, tm):
         ):
             skipped.append(skipped_row | dict(reason="readability"))
             continue
+        pair = None
+        if themed:
+            pair, reason = _theme_pair(plan, cues, v, i, boxes)
+            if reason:
+                skipped.append(skipped_row | dict(reason=reason))
+                continue
         result.append(
             dict(
+                **({"finish": finish} if finish else {}),
                 id=f"card-{i}",
                 action="fusion.card",
                 index=i,
@@ -114,7 +196,8 @@ def cards(plan, tm):
                 ink=v["ink"],
                 paper=v["paper"],
                 accent=v["accent"],
-                lines=[
+                lines=pair
+                or [
                     dict(
                         **line,
                         size=round(size, 6),
@@ -143,7 +226,8 @@ def cards(plan, tm):
 
 def bundle_cards(q, plan, folder):
     q["cards"] = [
-        {
+        {k: v[k] for k in ("finish",) if k in v}
+        | {
             k: v[k]
             for k in ("index", "start", "end", "segment", "paper", "ink", "accent", "lines", "kind")
         }

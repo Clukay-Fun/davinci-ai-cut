@@ -17,11 +17,12 @@ PATCH = fields(
     color=string("#[A-Fa-f0-9]{6}"),
     reason=string(),
 )
-GUIDE = """你是修订导演。先对照首版意图和独立审片意见。只处理有明确画面证据的一个对象。
-target 必须是 findings 中的 id。按时段不改原文、剪口、口播或其他图层。技术与审美均可。
+GUIDE = """你负责按 style_profile 修正本期成片偏差。只处理有实际证据的一个对象。
+target 必须是 findings 中的 id。不另创风格或移植样片内容。保护原文、剪口、口播和非目标图层。
 cue 支持字号 size（0.086 至 0.127）、去逐字 static、去强调 plain、改已有强调色 accent。
 card 可调文字色 ink，需高反差。仅在有 trim_to 选项时可用 trim 移除图卡尾段，
 不改字幕或剪口。结合原来意图与画面决定是否保留。push 调 scale，portrait 调 mix，motion 调 strength，
+全局 headline 仅记录意见，不允许跨全片自动改写。
 grade 调 saturation。value 填新数值，色值填 color。无充分理由或不能安全修订时 action 与
 target 均为 keep，不用的 value 填 0，color 填 #FFFFFF。用 #RRGGBB 给色值，说明原因和预期。"""
 
@@ -29,7 +30,7 @@ target 均为 keep，不用的 value 填 0，color 填 #FFFFFF。用 #RRGGBB 给
 def objects(plan):
     return {
         v["id"]: v
-        for group in ("operations", "moves", "portrait", "cards", "motion", "colors")
+        for group in ("operations", "moves", "portrait", "cards", "motion", "colors", "headlines")
         for v in plan.get(group, [])
     }
 
@@ -70,6 +71,7 @@ def apply(plan, patch, findings):
     if action == "keep":
         return None
     require(key in {x["id"] for x in findings if x["confidence"] >= 0.65}, "缺少独立证据")
+    require(key != "headline", "全片标题修改超出局部修订范围")
     target = objects(plan)[key]
     intent = deepcopy(plan["intent"])
     style = intent["style"]
@@ -152,6 +154,8 @@ def propose(path, plan, report, bundle, tm):
         options=options,
         coverage={k: v.get("checked_cues") for k, v in report.get("coverage", {}).items()},
     )
+    if "style_profile" in report:
+        data.update(style_profile=report["style_profile"], verification=report["verification"])
     patch = ask(
         path / "revision.json",
         "ai-director",

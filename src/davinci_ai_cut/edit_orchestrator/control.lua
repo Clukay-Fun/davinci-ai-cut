@@ -26,7 +26,7 @@ local function snapshot(t)
     local objects = {}
     local target
     for _, kind in ipairs({"video","audio"}) do
-        local extra=kind=="video" and q.images and t:GetName()=="Preview"
+        local extra=kind=="video" and ((q.images and t:GetName()=="Preview") or (q.headline and t:GetName()~=q.base))
         local count=t:GetTrackCount(kind)
         check((count==1 or (extra and count==2) or (kind=="audio" and q.sound and count>=2 and count<=q.sound[#q.sound].track)) and t:GetIsTrackEnabled(kind,1), "tracks")
         local items = t:GetItemListInTrack(kind,1)
@@ -152,11 +152,68 @@ local function render(p,t)
     out.render=status
     check(status=="Complete" or status=="Ready" or status=="Rendering","render_failed")
 end
+-- Resolve 21 can show the right MediaIn range in memory yet persist a stale
+-- GlobalOut after importing a composition. Reassert only a fully matched range.
+local function syncMediaRanges(t)
+    local function verify(input,a,s)
+        local first,last=a.COMPN_GlobalStart,a.COMPN_GlobalEnd
+        check(first==-s[3] and a.COMPN_RenderStart==0 and a.COMPN_RenderEnd==s[2]-s[1]-1 and last>=a.COMPN_RenderEnd,"source_range")
+        check(input:GetInput("GlobalIn",0)==first and input:GetInput("GlobalOut",0)==last and input:GetInput("ClipTimeStart",0)==first and input:GetInput("ClipTimeEnd",0)==last,"media_in_time")
+    end
+    local entries={}
+    for i,item in ipairs(t:GetItemListInTrack("video",1)) do
+        if item:GetFusionCompCount()>0 then
+            check(item:GetFusionCompCount()==1,"ambiguous_comp")
+            local comp=check(item:GetFusionCompByIndex(1),"missing_comp")
+            local input=check(comp:FindTool("MediaIn1"),"missing_source")
+            local a=comp:GetAttrs()
+            verify(input,a,q.spans[i])
+            entries[#entries+1]={input,comp,a.COMPN_GlobalEnd,q.spans[i]}
+        end
+    end
+    check(#entries>0,"no_compositions")
+    for _,entry in ipairs(entries) do
+        entry[1]:SetInput("GlobalOut",entry[3])
+        verify(entry[1],entry[2]:GetAttrs(),entry[4])
+    end
+    out.syncedInputs=#entries
+end
+-- Shared Text+ finishing. Optional channels are available on the second
+-- call, after the host has evaluated the newly enabled shading elements.
+local fontFamilies
+local function finishText(tx,s,write,at,accent)
+    fontFamilies=fontFamilies or resolve:Fusion().FontManager:GetFontList()
+    local families=fontFamilies
+    check(families[s.font] and families[s.font][s.face],"font_unavailable")
+    if write then tx:SetInput("CharacterSpacing",s.spacing) end
+    check(same(tx:GetInput("CharacterSpacing",at),s.spacing),"tracking")
+    if accent then return end
+    local fields={Thickness2=s.stroke,Red2=0,Green2=0,Blue2=0,Opacity2=s.opacity,SoftnessX3=s.shadow,SoftnessY3=s.shadow,Opacity3=s.shadow_alpha,Red3=0,Green3=0,Blue3=0}
+    if s.weight_edge then
+        fields.Thickness2=s.weight_edge
+        fields.Red2,fields.Green2,fields.Blue2=tx:GetInput("Red1",at),tx:GetInput("Green1",at),tx:GetInput("Blue1",at)
+        fields.ElementShape4=1
+        fields.Level4=3
+        fields.Thickness4=s.stroke
+        fields.Red4,fields.Green4,fields.Blue4=0,0,0
+        fields.Opacity4=s.opacity
+        check(same(tx:GetInput("Enabled4",at),1),"heading_edge")
+    end
+    for key,value in pairs(fields) do
+        if write then tx:SetInput(key,value) end
+        check(same(tx:GetInput(key,at),value),"text_"..key)
+    end
+    if write then tx:SetInput("Offset3",{s.dx,s.dy}) end
+    local shift=tx:GetInput("Offset3",at)
+    check(shift and same(shift[1],s.dx) and same(shift[2],s.dy),"shadow_offset")
+    check(same(tx:GetInput("Enabled2",at),1) and same(tx:GetInput("Enabled3",at),1),"text_shading")
+end
 --@moves
 --@portraits
 --@motion
 --@cards
 --@sound
+--@headline
 --@captions
 --@colors
 --@layoutTrial
@@ -218,6 +275,7 @@ local function run()
         snapshot(draft)
         check(out.objects==q.draftObjects and out.origin==q.parentOrigin,"draft_changed")
         captions(draft)
+        if q.headline then headline(p,draft,true) end
         q.importDir=q.exportDir
         q.exportDir=nil
         if p:GetTimelineCount()==2 then
@@ -237,6 +295,7 @@ local function run()
     if not q.colors then grade(item) end
     if q.captions then captions(t) end
     if q.colors then colors(t) end
+    if q.headline then headline(p,t,q.step=="apply") end
     if q.images then images(p,t) end
     if q.sound then sound(p,t) end
     if q.step=="layoutTrial" then
@@ -250,6 +309,7 @@ local function run()
         render(p,t)
     elseif q.step=="backup" or q.step=="checkpoint" then
         if not q.reuse then
+            if q.step=="backup" and q.captions then syncMediaRanges(t) end
             check(pm:SaveProject() and pm:ExportProject(q.project,q.drp,false),"backup")
         end
         out.exported=true
