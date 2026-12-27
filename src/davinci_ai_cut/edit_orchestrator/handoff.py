@@ -160,9 +160,8 @@ def deliver_profile(root, identity):
     return profile.name
 
 
-def write_brief(root, result):
-    """Plain local handoff. Keep filenames relative and preserve detailed JSON separately."""
-    from .store import publish_text
+def brief_text(root, result):
+    """Prepare the summary without publishing a delivery entry before the last check."""
 
     folder = result["cut"]
     index = load(root / "execution.json")
@@ -180,6 +179,8 @@ def write_brief(root, result):
         f"独立审片建议 {result['review']['verdict']}，详见 {folder}/review.json。",
         "待人工复核　" + "、".join(result["pending"]),
     ]
+    if "quality" in result:
+        lines.append(f"交付门禁已核对，{result['quality']['warnings']} 项提醒见 quality.json。")
     if "style_profile" in result:
         require(index["style_profile"] == result["style_profile"], "样片规范摘要冲突")
         profile = deliver_profile(root, result["style_profile"])
@@ -190,8 +191,14 @@ def write_brief(root, result):
         )
         lines.append("抽帧差异　" + result["review"]["verification"]["differences"])
         lines.append("未验范围　" + result["review"]["unseen"])
+    return "\n".join(lines) + "\n"
+
+
+def write_brief(root, result, *, prepared=None):
+    from .store import publish_text
+
+    text = brief_text(root, result) if prepared is None else prepared
     dest = root / "delivery.txt"
-    text = "\n".join(lines) + "\n"
     if not dest.exists() and not dest.is_symlink():
         publish_text(dest, text)
     require(not dest.is_symlink() and dest.read_bytes() == text.encode(), "交付摘要冲突")

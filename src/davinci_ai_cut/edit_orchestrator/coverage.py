@@ -1,0 +1,288 @@
+"""Plan-only diagnostics against admitted source evidence. Never infer speech end times."""
+
+import re
+from collections import defaultdict
+from fractions import Fraction
+from unicodedata import normalize
+
+from davinci_ai_cut.common.srt import parse_srt
+from davinci_ai_cut.common.time_math import nearest_frame
+from davinci_ai_cut.fcpxml_builder import TimelineMap
+
+from .baseline import require
+
+# Conservative protected occurrences. Retain the entire surrounding assertion,
+# including actor, units, signs and qualifiers, for exact comparison.
+_FACT = re.compile(
+    r"(?P<date>\d{2,4}[-./年]\d{1,2}(?:[-./月]\d{1,2}日?)?|[年月日号周])"
+    r"|(?P<number>[+＋负−\-￥¥$]?[零〇一二三四五六七八九十百千万亿两\d]+"
+    r"(?:[.．,，]\d+)*(?:多|余)?[千百亿万]*[元块%％‰]?)"
+    r"|(?P<negation>不得|不要|禁止|不|无|没|非|否|未|勿|别|免于|严禁)"
+    r"|(?P<condition>如果|若|除非|只有|仅|必须|方可|否则|至少|至多|超过|以上|以下)"
+    r"|(?P<relation>借|贷|担保|欠|付|转账|转给|汇|给|向|由|归|属于|收|退|被|判|甲方|乙方)"
+)
+
+
+def _key(text):
+    return "".join(c for c in normalize("NFKC", text).casefold() if c.isalnum())
+
+
+def _source(script, srt):
+    text = script.removeprefix("\ufeff")
+    if srt or re.search(r"(?m)^\s*\d+:\d+:\d+[,.]\d+\s*-->", text):
+        text = "\n".join(c.text for c in parse_srt(text))
+    lines, facts = [], []
+    offset = byte = 0
+    for i, raw in enumerate(text.splitlines(keepends=True), 1):
+        line = raw.rstrip("\r\n")
+        positions = [j for j, char in enumerate(line) for _ in _key(char)]
+        lines.append(dict(line=i, text=line, offset=offset, byte_offset=byte, positions=positions))
+        for clause in re.finditer(r"[^。！？；!?;]+[。！？；!?;]?", line):
+            for match in _FACT.finditer(line, *clause.span()):
+                facts.append(
+                    dict(
+                        line=i,
+                        span=list(match.span()),
+                        context=list(clause.span()),
+                        kind=match.lastgroup,
+                    )
+                )
+        offset += len(raw)
+        byte += len(raw.encode())
+    return lines, facts
+
+
+def _locate(line, cues):
+    """Only keep locations common to the earliest and latest ordered alignments."""
+    left, right = 0, len(line)
+    for cue in cues:
+        pos = line.find(cue["script"], left)
+        if pos < 0:
+            for item in cues:
+                item["span"] = None
+            return
+        left = pos + len(cue["script"])
+        cue["span"] = [pos, left]
+    for cue in reversed(cues):
+        right = line.rfind(cue["script"], 0, right)
+        if cue["span"][0] != right:
+            cue["span"] = None
+
+
+def _speech_key(text):
+    # Do not discard signs, decimal points and percentages during fact checks.
+    return "".join(
+        c for c in normalize("NFKC", text).casefold() if c.isalnum() or c in "+-−.%‰¥$"
+    ).replace("〇", "零")
+
+
+def _anchored(cue, words, groups):
+    """Only V1 numeric groups or documented corrections can link nonidentical text."""
+    ids = cue["token_ids"]
+    if not ids or ids != sorted(set(ids)) or not all(i in words for i in ids):
+        return False
+    pieces = {i: words[i] for i in ids}
+    for i in ids:
+        group = groups.get(i)
+        if not group:
+            continue
+        members = group["token_ids"]
+        if (
+            group["line"] != cue["line"]
+            or not set(members) <= pieces.keys()
+            or _speech_key("".join(words[k] for k in members)) != _speech_key(group["heard"])
+        ):
+            return False
+        pieces.update(dict.fromkeys(members, ""))
+        pieces[i] = group["script"]
+    return _speech_key("".join(pieces.values())) == _speech_key(cue["script"])
+
+
+def build_content(
+    script: str, alignment: dict, transcript: dict, tm: TimelineMap, *, srt: bool = False
+) -> dict:
+    """Freeze the denominator before selecting any objects. UTF-8 offsets refer to body text."""
+    lines, facts = _source(script, srt)
+    tokens, cues = [], []
+    grouped = defaultdict(list)
+    words = {}
+    corrected = [d for d in alignment["differences"] if d.get("corrected_from_script")]
+    groups = {
+        e["token_ids"][0]: e for e in [*alignment.get("normalized_equivalents", []), *corrected]
+    }
+    for t in transcript["tokens"]:
+        point = tm.map_source_time(Fraction(t["video_relative_time"]))
+        require(point.status != "out_of_bounds", "口播锚点超出原片")
+        if point.status == "kept":
+            require(t["token_id"] not in words, "口播锚点编号重复")
+            words[t["token_id"]] = t["text"]
+            tokens.append(
+                dict(
+                    id=t["token_id"],
+                    segment=point.segment_index,
+                    frame=nearest_frame(point.timeline_time, tm.fps),
+                    reliable=t["timestamp_valid"] and not t.get("is_fallback_source", False),
+                )
+            )
+    for c in alignment["cues"]:
+        segment = tm.kept_segments[c["segment_index"]]
+        a, b = Fraction(c["timeline_start"]), Fraction(c["timeline_end"])
+        require(segment.timeline_start <= a < b <= segment.timeline_end, "字幕证据越过保留段")
+        cue = c | dict(
+            start=nearest_frame(a, tm.fps),
+            end=min(nearest_frame(b, tm.fps), int(segment.timeline_end * tm.fps)),
+            anchored=_anchored(c, words, groups),
+            span=None,
+        )
+        cues.append(cue)
+        grouped[c["line"]].append(cue)
+    for line in lines:
+        _locate(line["text"], grouped[line["line"]])
+    return dict(
+        lines=lines,
+        facts=facts,
+        tokens=tokens,
+        cues=cues,
+        fps=str(tm.fps),
+        differences=alignment["differences"],
+        equivalents=alignment.get("normalized_equivalents", []),
+        max_gap_ms=alignment["max_gap_ms"],
+    )
+
+
+def _target(op, row, cues, gap, disputed):
+    """Legacy static review can combine existing cues, never cross a segment or extend one."""
+    target = next((c for c in cues if c["index"] == op["cue"]), None)
+    if not target or not target["span"]:
+        return None
+    span, expected = target["span"], [target]
+    if op.get("review") and disputed:
+        if (
+            target != cues[0]
+            or any(not c["span"] or c["segment_index"] != op["segment"] for c in cues)
+            or cues[0]["span"][0] != 0
+            or cues[-1]["span"][1] != len(row["text"])
+            or any(b["start_ms"] - a["end_ms"] > gap for a, b in zip(cues, cues[1:], strict=False))
+        ):
+            return None
+        span, expected = [0, len(row["text"])], cues
+    if (
+        op["start"] != target["start"]
+        or op["end"] != expected[-1]["end"]
+        or op["segment"] != target["segment_index"]
+        or op["start"] >= op["end"]
+        or "".join(x["text"] for x in op["layers"]) != row["text"][slice(*span)]
+    ):
+        return None
+    return span, expected
+
+
+def _counts(total, matched, unverified=0):
+    return dict(
+        total=total,
+        matched=matched,
+        unmatched=total - matched - unverified,
+        unverified=unverified,
+        exempt=0,
+    )
+
+
+def assess_content(content: dict, plan: dict, issues: list) -> dict:
+    """Measure exact plan associations, not native readback, pixels or intelligibility."""
+
+    def issue(severity, code, detail):
+        issues.append(dict(severity=severity, code=code, detail=detail))
+
+    rows = {r["line"]: r for r in content["lines"]}
+    by_id = {c["index"]: c for c in content["cues"]}
+    grouped, parents = defaultdict(list), defaultdict(set)
+    for c in content["cues"]:
+        grouped[c["line"]].append(c)
+        for token in c["token_ids"]:
+            parents[token].add(c["index"])
+    disputed = {d["line"] for d in content["differences"] if d["line"] is not None}
+    uncertain = disputed | {c["line"] for c in content["cues"] if not c["anchored"]}
+    if uncertain:
+        issue("U", "SCRIPT_DIFFERENCES", "原稿与转录存在差异，计划关联不能消除争议")
+    if any(c["span"] is None for c in content["cues"]):
+        issue("U", "AMBIGUOUS_SPAN", "无法唯一绑定原文位置")
+    present = defaultdict(set)
+    used = set()
+    previous = 0
+    for op in plan["operations"]:
+        c = by_id.get(op.get("cue"))
+        if not c or op.get("action") != "fusion.caption" or op["start"] < previous:
+            issue("H", "UNEXPECTED_CAPTION", "字幕对象未知、重复或顺序错误")
+            continue
+        line = c["line"]
+        candidate = _target(op, rows[line], grouped[line], content["max_gap_ms"], line in disputed)
+        if not candidate:
+            issue("H", "CAPTION_MISMATCH", "字幕正文、保留段或显示边界与原始证据不符")
+            continue
+        span, expected = candidate
+        previous = op["end"]
+        present[line].update(range(*span))
+        used.update(c["index"] for c in expected)
+    missing = [c["index"] for c in content["cues"] if c["index"] not in used]
+    total = sum(len(r["positions"]) for r in rows.values())
+    hit = sum(pos in present[i] for i, r in rows.items() for pos in r["positions"])
+    text = _counts(total, hit) | dict(missing_cues=missing)
+    if not total:
+        issue("U", "NO_BODY", "没有可核对的原文字位")
+    elif total != hit or missing:
+        issue("H", "MISSING_TEXT", "字幕未完整覆盖原文位置")
+
+    unpaired, unverified, unmatched = [], [], []
+    for token in content["tokens"]:
+        tid = token["id"]
+        ids = parents[tid]
+        if not ids:
+            unpaired.append(tid)
+            unverified.append(tid)
+            continue
+        if not token["reliable"] or len(ids) != 1:
+            unverified.append(tid)
+            continue
+        c = by_id[next(iter(ids))]
+        if (
+            not c["anchored"]
+            or token["segment"] != c["segment_index"]
+            or not c["start"] <= token["frame"] < c["end"]
+        ):
+            unverified.append(tid)
+            uncertain.add(c["line"])
+        elif c["index"] not in used:
+            unmatched.append(tid)
+    count = len(content["tokens"])
+    audio = _counts(count, count - len(unmatched) - len(unverified), len(unverified)) | dict(
+        aligned=count - len(unpaired),
+        unpaired=len(unpaired),
+        unpaired_ids=unpaired,
+        unmatched_ids=unmatched,
+        unverified_ids=unverified,
+    )
+    if not count or unverified:
+        issue("U", "UNVERIFIED_AUDIO", "保留口播缺少可核对的唯一发音依据")
+    if unmatched:
+        issue("H", "MISSING_AUDIO_CAPTIONS", "有已对齐发音锚点未被字幕覆盖")
+
+    missing_facts, pending = [], []
+    for i, fact in enumerate(content["facts"]):
+        line = fact["line"]
+        if not present[line].issuperset(range(*fact["context"])):
+            missing_facts.append(i)
+        elif line in uncertain:
+            pending.append(i)
+    n = len(content["facts"])
+    facts = _counts(n, n - len(missing_facts) - len(pending), len(pending)) | dict(
+        status="applicable" if n else "not_applicable",
+        rule="body_clause_v1",
+        scanned_lines=len(rows),
+        unmatched_ids=missing_facts,
+        unverified_ids=pending,
+    )
+    if missing_facts:
+        issue("H", "MISSING_FACT", "受保护事实、限定或上下文未完整显示")
+    if pending:
+        issue("U", "UNVERIFIED_FACT", "重要事实、否定或限定关系存在未解决的口播差异")
+    return dict(T=text, A=audio, F=facts)
