@@ -2,6 +2,7 @@
 
 from davinci_ai_cut.reference_style.calibration import FACE, FONT, PRINT, TITLE_IDS, check_type
 
+from . import locked_title
 from .baseline import require
 from .model import ask, fields, many, number, string
 from .plan import _check, segments
@@ -75,6 +76,26 @@ REFERENCE_ART = fields(
     ),
 )
 REFERENCE_ART["properties"].update(typography=PRINT, title_cues=TITLE_IDS)
+# Only the local compiler can add locked copy. A locked row has no spoken cue ID.
+LOCKED_ADAPTATION = fields(**(ADAPTATION["properties"] | dict(title=many(QUOTE, 0))))
+LOCKED_ROW = fields(
+    **(ROW["properties"] | dict(fragments=many(fields(text=string()), 1), separator=string("none")))
+)
+LOCK = fields(
+    text=string(r"[^\x00-\x1f]{1,500}(?:\r?\n[^\x00-\x1f]{1,500})?"),
+    sha256=string("[a-f0-9]{64}"),
+)
+LOCKED_ART = fields(
+    **{k: REFERENCE_ART["properties"][k] for k in REFERENCE_ART["required"] if k != "title"},
+    title=many(LOCKED_ROW, 2),
+    locked_title=LOCK,
+)
+LOCKED_ART["properties"]["typography"] = PRINT
+LOCKED_BRIEF = """依据已核对的 style_profile 把参考规范适配到当期画面。
+用户已独立指定标题，locked_title 是只读数据。不引用字幕作为标题，不重写或复述标题。
+title 必须为 []，由本机按样片排印。普通偏好、参考片旧标题和导演建议均不可更改文字。
+只从 card_options 选择有依据的图卡形式，不使用未经授权的素材。
+用简短单行中文说明适用规则、当期构图与不适用项，不创造另一套风格。"""
 SEPARATORS = {"space": " ", "dot": " · ", "bar": "｜", "none": ""}
 
 
@@ -111,7 +132,17 @@ def compile_art(choice, data):
     if printing:
         check_type(printing)
         extras["typography"] = printing
-    if ids := spec.get("title_cues"):
+    if "locked_title" in data:
+        _check(choice, LOCKED_ADAPTATION)
+        lock = data["locked_title"]
+        _check(lock, LOCK)
+        lines = locked_title.layout(lock["text"], data["title_rows"], printing)
+        choice = choice | dict(
+            title=[dict(fragments=[dict(text=line)], separator="none") for line in lines],
+            title_strategy="用户独立指定标题，按样片排印，仅布局分行",
+        )
+        extras["locked_title"] = lock.copy()
+    elif ids := spec.get("title_cues"):
         from .baseline import digest
 
         lookup = {c["id"]: c["text"].replace("\n", "") for c in data["cues"] if not c["review"]}
@@ -200,7 +231,9 @@ def resolve_rows(art, cues, required=False):
     from davinci_ai_cut.visual_insert.cards import quote
 
     reference = "profile_sha256" in art
-    _check(art, REFERENCE_ART if reference else WITH_SURFACE if "surface" in art else DESIGN)
+    locked = "locked_title" in art
+    schema = REFERENCE_ART if reference else WITH_SURFACE if "surface" in art else DESIGN
+    _check(art, LOCKED_ART if locked else schema)
     surface = art.get("surface")
     require(not surface or not surface["opacity"] or art["title"], "无标题时不可加底色")
     require(not required or art["title"], "用户要求全局主题")
@@ -209,6 +242,15 @@ def resolve_rows(art, cues, required=False):
     printing = art.get("typography")
     if printing:
         check_type(printing)
+    if locked:
+        lines = locked_title.layout(art["locked_title"]["text"], len(art["title"]), printing)
+        require(
+            all(
+                row["fragments"] == [dict(text=line)]
+                for row, line in zip(art["title"], lines, strict=True)
+            ),
+            "锁定标题文字或分行已改变",
+        )
     ids = art.get("title_cues", [])
     if ids:
         require(
@@ -217,11 +259,12 @@ def resolve_rows(art, cues, required=False):
         )
     for v in art["title"]:
         parts = v["fragments"]
-        require(parts and all(quote(cues, p) for p in parts), "主题词需逐项引用有效原文")
+        if not locked:
+            require(parts and all(quote(cues, p) for p in parts), "主题词需逐项引用有效原文")
         sep = SEPARATORS[v["separator"]]
         text = sep.join(p["text"] for p in parts)
         raw = "".join(p["text"] for p in parts)
-        require(len(raw) >= 2, "标题过短")
+        require(locked or len(raw) >= 2, "标题过短")
         if not sep:
             # Fragments can be individually genuine yet create a new amount together.
             check_boundaries(parts)
@@ -274,6 +317,8 @@ def resolve_rows(art, cues, required=False):
                 width=round(width + 0.036, 6),
                 height=round(0.56 * v["size"] + 0.009, 6),
             )
+    if locked:
+        return rows  # User copy may deliberately repeat a spoken sentence.
     combined = "".join(p["text"] for line in art["title"] for p in line["fragments"])
     for key, cue in cues.items():
         if key in ids:
@@ -291,10 +336,23 @@ def supported(tm):
 
 
 def direct_art(root, data, sample, required, tm, protocol="reference.1"):
+    locked = "locked_title" in data
+    require(not locked or protocol == "reference.2", "锁定标题需要 reference.2")
+    required = required or locked
     require(not required or supported(tm), "当前全局标题仅验证竖屏 1080×1920")
-    require(protocol == "reference.1" and data.get("style_profile"), "需要已核对的 Style Profile")
+    require(
+        protocol in ("reference.1", "reference.2") and data.get("style_profile"),
+        "需要已核对的 Style Profile",
+    )
     data = data | reference_layout(data, tm, required)
-    if data["style_profile"].get("title_cues"):
+    if locked:
+        _check(data["locked_title"], LOCK)
+        locked_title.layout(
+            data["locked_title"]["text"],
+            data["title_rows"],
+            data["style_profile"].get("typography"),
+        )
+    elif data["style_profile"].get("title_cues"):
         data["verified_whole_rows"] = True
     error = ""
     cues = {
@@ -306,9 +364,9 @@ def direct_art(root, data, sample, required, tm, protocol="reference.1"):
             choice = ask(
                 root / f"director-design-{attempt}.json",
                 "ai-director",
-                REFERENCE_BRIEF,
+                LOCKED_BRIEF if locked else REFERENCE_BRIEF,
                 data | dict(require_title=int(required), validation_error=error),
-                ADAPTATION,
+                LOCKED_ADAPTATION if locked else ADAPTATION,
                 [sample],
             )
             design = compile_art(choice, data)

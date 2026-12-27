@@ -24,6 +24,7 @@ local function captions(timeline)
     out.cards=0
     out.portraits=0
     out.moves=0
+    if q.verifyText then out.pageText="" end
     out.captions=0
     out.layers=0
     out.revised=q.revised
@@ -262,7 +263,12 @@ local function captions(timeline)
                     check(same(n:GetInput("Thickness2",at),style.stroke) and same(n:GetInput("Red2",at),0.012) and same(n:GetInput("Green2",at),0.018) and same(n:GetInput("Blue2",at),0.03),"stroke")
                     if style.shadow>0 then check(same(n:GetInput("SoftnessX3",at),style.shadow) and same(n:GetInput("SoftnessY3",at),style.shadow),"shadow") end
                 end
-                check(n:GetInput("StyledText",at)==v.text and n:GetInput("Font",at)==style.font and n:GetInput("Style",at)==style.face,"font_or_body")
+                local body=n:GetInput("StyledText",at)
+                if q.verifyText then
+                    check(n:GetInput("StyledText",row["end"]-1+offset)==body,"caption_text_changed")
+                    out.pageText=out.pageText..row.cue.."."..j..":"..#body..":"..body
+                end
+                check(body==v.text and n:GetInput("Font",at)==style.font and n:GetInput("Style",at)==style.face,"font_or_body")
                 check(same(n:GetInput("Size",at),v.size),"size")
                 if v.zoom>1 then check(same(n:GetInput("Size",at+2),v.size*v.zoom),"zoom") end
                 for _,p in ipairs(v.reveal) do

@@ -3,13 +3,14 @@
 import re
 from collections import defaultdict
 from fractions import Fraction
+from itertools import groupby
 from unicodedata import normalize
 
 from davinci_ai_cut.common.srt import parse_srt
 from davinci_ai_cut.common.time_math import nearest_frame
 from davinci_ai_cut.fcpxml_builder import TimelineMap
 
-from .baseline import require
+from .baseline import canonical, require
 
 # Conservative protected occurrences. Retain the entire surrounding assertion,
 # including actor, units, signs and qualifiers, for exact comparison.
@@ -99,7 +100,13 @@ def _anchored(cue, words, groups):
 
 
 def build_content(
-    script: str, alignment: dict, transcript: dict, tm: TimelineMap, *, srt: bool = False
+    script: str,
+    alignment: dict,
+    transcript: dict,
+    tm: TimelineMap,
+    *,
+    srt: bool = False,
+    local: bool = False,
 ) -> dict:
     """Freeze the denominator before selecting any objects. UTF-8 offsets refer to body text."""
     lines, facts = _source(script, srt)
@@ -124,6 +131,12 @@ def build_content(
                     reliable=t["timestamp_valid"] and not t.get("is_fallback_source", False),
                 )
             )
+            if local:
+                tokens[-1].update(
+                    text=t["text"],
+                    source_time=t["video_relative_time"],
+                    timeline_time=str(point.timeline_time),
+                )
     for c in alignment["cues"]:
         segment = tm.kept_segments[c["segment_index"]]
         a, b = Fraction(c["timeline_start"]), Fraction(c["timeline_end"])
@@ -187,19 +200,10 @@ def _counts(total, matched, unverified=0):
     )
 
 
-def assess_content(content: dict, plan: dict, issues: list) -> dict:
-    """Measure exact plan associations, not native readback, pixels or intelligibility."""
-
-    def issue(severity, code, detail):
-        issues.append(dict(severity=severity, code=code, detail=detail))
-
-    rows = {r["line"]: r for r in content["lines"]}
-    by_id = {c["index"]: c for c in content["cues"]}
-    grouped, parents = defaultdict(list), defaultdict(set)
+def _legacy_links(content, plan, rows, by_id, issue):
+    grouped = defaultdict(list)
     for c in content["cues"]:
         grouped[c["line"]].append(c)
-        for token in c["token_ids"]:
-            parents[token].add(c["index"])
     disputed = {d["line"] for d in content["differences"] if d["line"] is not None}
     uncertain = disputed | {c["line"] for c in content["cues"] if not c["anchored"]}
     if uncertain:
@@ -223,16 +227,255 @@ def assess_content(content: dict, plan: dict, issues: list) -> dict:
         previous = op["end"]
         present[line].update(range(*span))
         used.update(c["index"] for c in expected)
-    missing = [c["index"] for c in content["cues"] if c["index"] not in used]
+    matched = {tid for i in used for tid in by_id[i]["token_ids"]}
+    missing = [i for i in by_id if i not in used]
+    return present, matched, uncertain, set(), {}, dict(missing_cues=missing)
+
+
+def _layers_match(op, page, floor):
+    """Check the actual row breaks, scale and complete-display interval independently."""
+    start, end = page["start"], page["end"]
+    layers = op.get("layers", [])
+    if not layers or any(
+        not start <= layer["start"] < end or layer["size"] < floor for layer in layers
+    ):
+        return False
+    rows = [
+        "".join(layer["text"] for layer in group)
+        for _, group in groupby(layers, key=lambda layer: layer["y"])
+    ]
+    stable = max(
+        layer["reveal"][-1][0] if layer.get("reveal") else layer["start"] for layer in layers
+    )
+    return (
+        rows == page["display_text"].split("\n")
+        and start <= stable < end
+        and op.get("evidence_frames") == [stable, end - 1]
+        and (
+            not page["review"]
+            or all(
+                not layer.get("reveal")
+                and not layer.get("highlight")
+                and "active_end" not in layer
+                and layer["start"] == start
+                for layer in layers
+            )
+        )
+    )
+
+
+def _page_matches(op, page, source, following, line, tokens):
+    """A page ID is local to the plan. Verify its text, original occurrence and exact onsets."""
+    start, end = page["start"], page["end"]
+    a, b = page["span"]
+    ids = page["token_ids"]
+    fields = dict(
+        id=f"cue-{page['index']}",
+        cue=page["index"],
+        origin=source["index"],
+        segment=source["segment_index"],
+        span=[a, b],
+        span_ids=[[source["line"], a, b]],
+        token_ids=ids,
+        start=start,
+        end=end,
+        review=int(page["review"]),
+    )
+    if canonical(fields) != canonical({k: op.get(k) for k in fields}):
+        return False
+    last = source
+    eligible = source["token_ids"]
+    if source["span"] and b > source["span"][1]:
+        # The only admissible join is two adjacent, whole, undisputed cues.
+        if not (
+            following
+            and following["span"]
+            and following["anchored"]
+            and source["anchored"]
+            and not page["review"]
+            and following["line"] == source["line"]
+            and following["segment_index"] == source["segment_index"]
+            and Fraction(source["timeline_end"]) == Fraction(following["timeline_start"])
+            and source["span"][1] == following["span"][0]
+            and source["token_ids"][-1] + 1 == following["token_ids"][0]
+            and [a, b] == [source["span"][0], following["span"][1]]
+            and [start, end] == [source["start"], following["end"]]
+        ):
+            return False
+        last = following
+        eligible = eligible + last["token_ids"]
+    return (
+        source["span"]
+        and source["span"][0] <= a < b <= last["span"][1]
+        and line[a:b] == page["script"] == page["display_text"].replace("\n", "")
+        and source["start"] <= start < end <= last["end"]
+        and ids
+        and start == tokens[ids[0]]["frame"]
+        and (end == last["end"] or any(tokens[i]["frame"] == end for i in eligible))
+        and ids
+        == [tid for tid in eligible if tid in tokens and start <= tokens[tid]["frame"] < end]
+        and all(tokens[tid]["segment"] == source["segment_index"] for tid in ids)
+    )
+
+
+def _homophone(change, tokens, page):
+    """A V1 correction alone does not establish phonetic equivalence."""
+    ids = change.get("token_ids", [])
+    if not (
+        change.get("corrected_from_script")
+        and change["kind"] == "possible_misread"
+        and len(ids) == 1
+    ):
+        return False
+    written, heard = _key(change["script"]), _key(change["heard"])
+    if (
+        len(heard) != 1
+        or len(written) != 1
+        or not any({written, heard} == set(pair) for pair in ("在再", "做作", "像象", "查察"))
+    ):
+        return False
+    if written in "在再":
+        # 再 can change the number of actions. Only accept a clear location in the
+        # original, never infer that another transfer, signature, etc. was requested.
+        text = page["script"]
+        if (
+            written == "再"
+            or text.count("在") != 1
+            or not re.search("在(?:[这那哪][里儿边]|门口|路口|楼[上下]|室[内外])", text)
+        ):
+            return False
+    previous, word, following = (
+        tokens.get(i)
+        for i in (change.get("previous_token_id"), ids[0], change.get("next_token_id"))
+    )
+    return (
+        all(t and t["reliable"] for t in (previous, word, following))
+        and previous["id"] + 1 == word["id"] == following["id"] - 1
+        and _key(word["text"]) == heard
+        and previous["segment"] == word["segment"] == following["segment"]
+        and previous["frame"] < word["frame"] < following["frame"]
+    )
+
+
+def _page_links(content, plan, rows, by_id, issue):
+    from davinci_ai_cut.subtitle_style.breaks import minimum
+    from davinci_ai_cut.subtitle_style.local import pages
+
+    # Reconstruct from the original evidence even for an OCR subset. Dropping an object
+    # cannot change the boundaries, expected copy, ordinals or denominator of the others.
+    expected, warnings = pages(content, plan["style"])
+    floor = minimum(plan["style"])
+    lookup = {p["index"]: p for p in expected}
+    require(len(lookup) == len(expected), "分页编号重复")
+    tokens = {t["id"]: t for t in content["tokens"]}
+    corrections = {w["position"] for w in warnings if w.get("reason") == "script_correction"}
+    static = {tid: p for p in expected if p["review"] for tid in p["token_ids"]}
+    protected = defaultdict(set)
+    fractured = defaultdict(set)
+    edges = defaultdict(set)
+    for page in expected:
+        edges[page["line"]].update(page["span"])
+    for warning in warnings:
+        if warning.get("reason") == "protected_boundary":
+            fractured[warning["line"]].update(range(*warning["span"]))
+    for fact in content["facts"]:
+        line = fact["line"]
+        protected[line].update(range(*fact["context"]))
+        a, b = fact["span"]
+        # Even a planner that returned both halves cannot certify the whole assertion.
+        if not edges[line].isdisjoint(range(a + 1, b)):
+            fractured[line].update(range(a, b))
+    if fractured:
+        issue("U", "PROTECTED_BOUNDARY", "重要词组缺少完整且连续的页面，相关事实待核")
+    uncertain = {c["line"] for c in content["cues"] if not c["anchored"]}
+    disputed = set()
+    for i, change in enumerate(content["differences"]):
+        ids = change.get("token_ids", [])
+        page = static.get(ids[0]) if len(ids) == 1 and i in corrections else None
+        if page and page["line"] == change["line"]:
+            # Even a homophone such as 在/再 can alter a payment assertion.
+            if protected[page["line"]].isdisjoint(range(*page["span"])) and _homophone(
+                change, tokens, page
+            ):
+                issue("W", "SCRIPT_CORRECTION", "按可靠锚点局部静态显示原文，保留纠正记录")
+                continue
+        else:
+            uncertain.add(change["line"])
+        disputed.update(ids)
+    if uncertain or disputed:
+        issue("U", "SCRIPT_DIFFERENCES", "存在未解释的原稿或口播差异")
+    if any(not c["span"] for c in by_id.values()):
+        issue("U", "AMBIGUOUS_SPAN", "无法唯一绑定原文位置")
+
+    present = defaultdict(set)
+    used, matched = set(), set()
+    previous = 0
+    for op in plan["operations"]:
+        page = lookup.get(op.get("cue"))
+        if (
+            not page
+            or page["index"] in used
+            or op.get("action") != "fusion.caption"
+            or page["start"] < previous
+        ):
+            issue("H", "UNEXPECTED_CAPTION", "字幕页未知、重复或顺序错误")
+            continue
+        cue = by_id[page["origin"]]
+        line = cue["line"]
+        if not _layers_match(op, page, floor) or not _page_matches(
+            op, page, cue, by_id.get(cue["index"] + 1), rows[line]["text"], tokens
+        ):
+            issue("H", "CAPTION_MISMATCH", "分页字位、文字、锚点或保留段与原始证据不符")
+            continue
+        used.add(page["index"])
+        matched.update(page["token_ids"])
+        present[line].update(range(*page["span"]))
+        previous = page["end"]
+    missing = [
+        i
+        for i, c in by_id.items()
+        if not c["span"] or not present[c["line"]].issuperset(range(*c["span"]))
+    ]
+    return (
+        present,
+        matched,
+        uncertain,
+        disputed,
+        fractured,
+        dict(missing_cues=missing, missing_pages=[k for k in lookup if k not in used]),
+    )
+
+
+def assess_content(content: dict, plan: dict, issues: list) -> dict:
+    """Measure exact plan associations, not native readback, pixels or intelligibility."""
+
+    def issue(severity, code, detail):
+        issues.append(dict(severity=severity, code=code, detail=detail))
+
+    rows = {r["line"]: r for r in content["lines"]}
+    by_id = {c["index"]: c for c in content["cues"]}
+    parents = defaultdict(set)
+    for c in content["cues"]:
+        for token in c["token_ids"]:
+            parents[token].add(c["index"])
+    paged = plan.get("schema_version") == "2.9"
+    if not paged and any("timeline_time" in t for t in content["tokens"]):
+        issue("H", "CAPTION_SCHEMA", "分页任务禁止回退为旧版整行判定")
+        plan = plan | {"operations": []}
+    links = _page_links if paged else _legacy_links
+    present, matched, uncertain, disputed, fractured, missing = links(
+        content, plan, rows, by_id, issue
+    )
     total = sum(len(r["positions"]) for r in rows.values())
     hit = sum(pos in present[i] for i, r in rows.items() for pos in r["positions"])
-    text = _counts(total, hit) | dict(missing_cues=missing)
+    text = _counts(total, hit) | missing
     if not total:
         issue("U", "NO_BODY", "没有可核对的原文字位")
-    elif total != hit or missing:
+    elif total != hit or any(missing.values()):
         issue("H", "MISSING_TEXT", "字幕未完整覆盖原文位置")
 
     unpaired, unverified, unmatched = [], [], []
+    uncertain_positions = defaultdict(set)
     for token in content["tokens"]:
         tid = token["id"]
         ids = parents[tid]
@@ -240,7 +483,16 @@ def assess_content(content: dict, plan: dict, issues: list) -> dict:
             unpaired.append(tid)
             unverified.append(tid)
             continue
-        if not token["reliable"] or len(ids) != 1:
+        if not token["reliable"] or len(ids) != 1 or tid in disputed:
+            if paged:
+                # A localized correction does not invalidate an unrelated sentence on
+                # the same line. Keep its entire original cue under review, not just a glyph.
+                for parent in ids:
+                    cue = by_id[parent]
+                    if cue["span"]:
+                        uncertain_positions[cue["line"]].update(range(*cue["span"]))
+                    else:
+                        uncertain.add(cue["line"])
             unverified.append(tid)
             continue
         c = by_id[next(iter(ids))]
@@ -251,7 +503,7 @@ def assess_content(content: dict, plan: dict, issues: list) -> dict:
         ):
             unverified.append(tid)
             uncertain.add(c["line"])
-        elif c["index"] not in used:
+        elif tid not in matched:
             unmatched.append(tid)
     count = len(content["tokens"])
     audio = _counts(count, count - len(unmatched) - len(unverified), len(unverified)) | dict(
@@ -269,9 +521,12 @@ def assess_content(content: dict, plan: dict, issues: list) -> dict:
     missing_facts, pending = [], []
     for i, fact in enumerate(content["facts"]):
         line = fact["line"]
-        if not present[line].issuperset(range(*fact["context"])):
+        context = range(*fact["context"])
+        if line in fractured and not fractured[line].isdisjoint(context):
+            pending.append(i)
+        elif not present[line].issuperset(context):
             missing_facts.append(i)
-        elif line in uncertain:
+        elif line in uncertain or not uncertain_positions[line].isdisjoint(context):
             pending.append(i)
     n = len(content["facts"])
     facts = _counts(n, n - len(missing_facts) - len(pending), len(pending)) | dict(

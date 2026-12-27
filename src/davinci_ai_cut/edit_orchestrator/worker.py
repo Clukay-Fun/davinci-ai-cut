@@ -347,7 +347,8 @@ def _direct(root, bundle, tm, config, hashes):
         and trace["response"]["ticket"] == trace["ticket"]
         and trace["evidence"] == [sample.evidence()]
         and selection
-        == translate(trace["response"]["result"], bundle, tm, config, art, data) | metadata,
+        == translate(trace["response"]["result"], bundle, tm, config, art, data, root=root)
+        | metadata,
         "导演版本冲突",
     )
     return selection, data["style_profile"]
@@ -364,6 +365,7 @@ def _run(root):
         status(root)["job"], config, bundle, admitted["hashes"], tm, profile
     )
     quality.checkpoint(root / "requirements.json", requirements)
+    quality.ensure_title(root, requirements)
     record(root, "direct", requirements=digest(requirements))
     selection, selected_profile = _direct(root, bundle, tm, config, admitted["hashes"])
     previous = Path(config["previous"]) if config["previous"] else None

@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 
 from davinci_ai_cut.common.outputs import write_outputs
 
-from .baseline import admit, fingerprint, fingerprints, load, require
+from .baseline import admit, fingerprint, fingerprints, load, require, verified_bytes
 from .store import private, publish
 
 
@@ -24,14 +24,45 @@ def cli(name, *args, allow_empty=False):
     return result.returncode
 
 
+def title_lock(config):
+    """Keep the source path local. Neither preferences nor the model can supply this binding."""
+    source = config.get("title_input")
+    if config.get("direction_schema") != "reference.2":
+        require(source is None, "旧协议不能绑定标题输入")
+        return None
+    if source == {"mode": "auto"}:
+        return None
+    require(
+        isinstance(source, dict)
+        and set(source) == {"mode", "role", "identity", "path"}
+        and source["mode"] == "user"
+        and source["role"] == "title"
+        and config["require_title"] is True,
+        "独立标题输入不完整",
+    )
+    path = Path(source["path"])
+    body = (config["inputs"] or config)["script"]
+    require(not path.samefile(body), "请分开提供标题文件和口播正文")
+    raw = verified_bytes(path, source["identity"])
+    text = raw.decode("utf-8-sig")
+    text = text.removesuffix("\r\n") if text.endswith("\r\n") else text.removesuffix("\n")
+    from .locked_title import display_text
+
+    display_text(text)
+    return dict(text=text, sha256=source["identity"]["sha256"])
+
+
 def snapshot(config):
     if config["inputs"]:
-        return fingerprints(config["inputs"])
-    assets = {}
-    for name in ("video", "script"):
-        p = Path(config[name])
-        require(p.resolve() == p, "输入必须是规范绝对路径")
-        assets[name] = fingerprint(p)
+        assets = fingerprints(config["inputs"])
+    else:
+        assets = {}
+        for name in ("video", "script"):
+            p = Path(config[name])
+            require(p.resolve() == p, "输入必须是规范绝对路径")
+            assets[name] = fingerprint(p)
+    if title_lock(config):
+        assets["title"] = config["title_input"]["identity"]
     return assets
 
 
@@ -171,6 +202,15 @@ def options(args):
         ),
         "音频条目格式错误",
     )
+    title = getattr(args, "title_file", None)
+    source = dict(mode="auto")
+    if title:
+        title = title.absolute()
+        require(
+            title.resolve() == title and title.is_file() and title.stat().st_size <= 4096,
+            "标题路径或长度无效",
+        )
+        source = dict(mode="user", role="title", path=str(title), identity=fingerprint(title))
     config = dict(
         inputs=load(args.inputs) if args.inputs else None,
         video=str(args.video.absolute()) if args.video else None,
@@ -179,8 +219,9 @@ def options(args):
         model_dir=str(args.model_dir.absolute()) if args.model_dir else None,
         previous=str(args.from_task.absolute()) if args.from_task else None,
         preferences=args.preferences,
-        require_title=getattr(args, "require_title", False),
-        direction_schema="reference.1",
+        require_title=bool(title or getattr(args, "require_title", False)),
+        title_input=source,
+        direction_schema="reference.2",
         style_profile=binding,
         retries=args.retries,
         allow_model=True,

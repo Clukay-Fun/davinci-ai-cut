@@ -172,11 +172,38 @@ def material(bundle, tm, config, hashes):
     )
     require(samples and len(samples) * 10 < segments(tm)[-1][1], "素材过短，拒绝密集发送")
     report = load(Path(bundle["alignment"]), identity=hashes["alignment"])
-    disputed = {d["line"] for d in report["differences"]}
+    script = verified_bytes(Path(bundle["script"]), hashes["script"]).decode("utf-8-sig")
+    transcript = load(Path(bundle["transcript"]), identity=hashes["transcript"])
+    profile = reference(config)
+    cues = report["cues"]
+    extra = {}
+    if config.get("direction_schema") == "reference.2":
+        from davinci_ai_cut.subtitle_style.local import pages
+
+        from .coverage import build_content
+        from .intake import title_lock
+
+        content = build_content(
+            script,
+            report,
+            transcript,
+            tm,
+            srt=Path(bundle["script"]).suffix.lower() == ".srt",
+            local=True,
+        )
+        layout = reference_style(dict(focus=[]), profile, dict(subtitle={}), [])
+        cues, _ = pages(content, layout)
+        require(cues, "无可安全排版的字幕页，请检查应有清单")
+        if lock := title_lock(config):
+            extra["locked_title"] = lock
+    else:
+        disputed = {d["line"] for d in report["differences"]}
+        cues = [c | dict(review=c["line"] in disputed) for c in cues]
     return dict(
+        **extra,
         script_origin=bundle["script_origin"],
-        copy=verified_bytes(Path(bundle["script"]), hashes["script"]).decode("utf-8-sig"),
-        transcript=load(Path(bundle["transcript"]), identity=hashes["transcript"])["text"],
+        copy=script,
+        transcript=transcript["text"],
         fps=str(tm.fps),
         segments=segments(tm),
         safe_box=safe_box(tm),
@@ -192,19 +219,19 @@ def material(bundle, tm, config, hashes):
                 heard=c["heard"],
                 start_ms=c["start_ms"],
                 end_ms=c["end_ms"],
-                review=c["line"] in disputed,
+                review=c["review"],
             )
-            for c in report["cues"]
+            for c in cues
         ],
         images=list(catalog(config["images"])),
         sounds={k: v["role"] for k, v in config["audio"].items() if v.get("approved") is True},
         preferences=config["preferences"],
-        style_profile=reference(config),
+        style_profile=profile,
         profile_sha256=config["style_profile"]["identity"]["sha256"],
     )
 
 
-def translate(answer, bundle, tm, config, art, data):
+def translate(answer, bundle, tm, config, art, data, *, root=None):
     _check(answer, REFERENCE_DIRECT)
     profile = data["style_profile"]
     require(art["profile_sha256"] == data["profile_sha256"], "样片适配身份不符")
@@ -221,7 +248,19 @@ def translate(answer, bundle, tm, config, art, data):
     intent["images"] = config["images"]
     grades = [g for g in answer["grades"] if any(g[k] != v for k, v in NEUTRAL.items())]
     intent["grades"] = grades
-    ops = design(bundle, tm, "check", "check", answer["style"])["operations"]
+    make = design
+    if config.get("direction_schema") == "reference.2":
+        from davinci_ai_cut.subtitle_style.local import design as make
+
+        from .intake import title_lock
+        from .protocol import binding
+
+        require(
+            art.get("locked_title") == data.get("locked_title") == title_lock(config),
+            "标题来源不符",
+        )
+        intent["protocol"] = binding(load(root / "requirements.json"))
+    ops = make(bundle, tm, "check", "check", answer["style"])["operations"]
     degraded = []
     if profile.get("registered"):
         from davinci_ai_cut.reference_style.calibration import bind
@@ -298,7 +337,7 @@ def direct(folder, bundle, tm, config):
                 REFERENCE_DIRECT,
                 [sample],
             )
-            result = translate(answer, bundle, tm, config, art, data)
+            result = translate(answer, bundle, tm, config, art, data, root=folder)
             from .sequence import compose
 
             compose(bundle, tm, "validation", "validation", result["intent"])

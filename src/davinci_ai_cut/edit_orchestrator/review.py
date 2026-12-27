@@ -81,8 +81,11 @@ def inspect(cut, tm, previous=None, ranges=(), style_profile=None, *, evidence=N
     bundle, _, plan = context(cut, state)
     path = cut / "after.mp4"
     audit = cut / "video-review.json"
+    from .protocol import sample_script
+
     if not audit.exists():
-        cli("video-review", path, "--srt", bundle["srt"], "--output", audit)
+        srt = sample_script(cut, plan, bundle["srt"], create=True)
+        cli("video-review", path, "--srt", srt, "--output", audit)
     report = load(audit)
     require(
         report["source"]["source_file_sha256"] == state["artifacts"]["after"]["sha256"],

@@ -26,21 +26,42 @@ def compose(bundle, tm, run, baseline, intent, track=None):
             "motion",
             "sound",
             "art",
+            "protocol",
             "accents",
             "sizes",
         }
         and "revision" not in intent["style"],
         "不支持的联合计划",
     )
-    plan = design(bundle, tm, run, baseline, intent["style"])
+    from .protocol import validate_intent
+
+    local = validate_intent(intent)
+    make = design
+    if local:
+        from davinci_ai_cut.subtitle_style.local import design as make
+
+    plan = make(bundle, tm, run, baseline, intent["style"])
     if "sizes" in intent:
         changes = intent["sizes"]
         require(type(changes) is dict and 1 <= len(changes) <= 2, "局部字号次数无效")
         for cue, size in changes.items():
-            alt = design(bundle, tm, run, baseline, intent["style"] | dict(size=size))
+            alt = make(bundle, tm, run, baseline, intent["style"] | dict(size=size))
             match = [c for c in alt["operations"] if str(c["cue"]) == cue and not c["review"]]
             original = [c for c in plan["operations"] if str(c["cue"]) == cue and not c["review"]]
             require(len(match) == len(original) == 1, "无法独立调整字号")
+            if local:
+                from davinci_ai_cut.subtitle_style.breaks import minimum
+
+                require(
+                    all(
+                        original[0][k] == match[0][k]
+                        for k in ("span_ids", "token_ids", "start", "end")
+                    )
+                    and min(layer["size"] for layer in match[0]["layers"])
+                    >= minimum(intent["style"]),
+                    "局部字号改变分页或低于原样片可读下限",
+                )
+                original[0]["evidence_frames"] = match[0]["evidence_frames"]
             original[0]["layers"] = match[0]["layers"]
     if "accents" in intent:
         import re
@@ -118,6 +139,8 @@ def compose(bundle, tm, run, baseline, intent, track=None):
         from .visual import apply
 
         apply(plan, tm, intent["art"])
+        if local:
+            plan["schema_version"] = "2.9"
     return plan
 
 
@@ -128,6 +151,8 @@ def validate_sequence(plan, bundle, tm, run, baseline):
 
 
 def enrich(q, plan):
+    if plan.get("schema_version") == "2.9":
+        q["verifyText"] = True
     q["moves"] = [{k: m[k] for k in ("start", "segment", "pivot", "keys")} for m in plan["moves"]]
 
     if "crop" in plan:
@@ -153,6 +178,13 @@ def enrich(q, plan):
 
 
 def readback(q, r):
+    if q.get("verifyText"):
+        from .protocol import readback_matches
+
+        require(
+            readback_matches(q["captions"], q.get("headline", {}).get("lines", []), r),
+            "原生字幕或标题逐层回读不符",
+        )
     if "crop" in q:
         require(int(r.get("registered", 0)) == len(q["spans"]), "构图校准回读不完整")
     if "headline" in q:
