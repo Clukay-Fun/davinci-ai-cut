@@ -39,6 +39,10 @@ def build_requirements(job, config, bundle, hashes, tm, profile, *, title=None):
     """Freeze before selection. Only legacy offline replay may pass title text directly."""
     local = config["direction_schema"] == "reference.2"
     require(local or config["direction_schema"] == "reference.1", "未受支持的导演协议")
+    from .retained import SOURCE
+
+    speech = "caption_source" in config
+    require(not speech or (local and config["caption_source"] == SOURCE), "未知字幕来源")
     body = Path(bundle["script"])
     script = verified_bytes(body, hashes["script"]).decode("utf-8-sig")
     transcript = load(Path(bundle["transcript"]), identity=hashes["transcript"])
@@ -49,7 +53,13 @@ def build_requirements(job, config, bundle, hashes, tm, profile, *, title=None):
         "剪后映射与准入视频不符",
     )
     content = build_content(
-        script, alignment, transcript, tm, srt=body.suffix.lower() == ".srt", local=local
+        script,
+        alignment,
+        transcript,
+        tm,
+        srt=body.suffix.lower() == ".srt",
+        local=local,
+        speech=speech,
     )
     params = profile["parameters"]
     expected = params["title"]
@@ -170,7 +180,15 @@ def evaluate(req, plan, state, video, review):
             unverified=planned["unverified"] + planned["matched"] - verified,
             exempt=planned["exempt"],
         )
-    if any(confirmed[key]["matched"] != metrics[key]["matched"] for key in ("T", "A", "F")):
+    if "speech" in req["content"]:
+        confirmed["A"]["associated"] = subset["A"]["associated"]
+        confirmed["A"]["unverified_on_screen"] = (
+            metrics["A"]["associated"] - subset["A"]["associated"]
+        )
+    if any(
+        confirmed[key]["matched"] != metrics[key]["matched"]
+        for key in (("A", "F") if "speech" in req["content"] else ("T", "A", "F"))
+    ) or confirmed["A"].get("unverified_on_screen"):
         issues.append(dict(severity="U", code="FRAME_COVERAGE", detail="实帧未证实全部计划关联"))
     if evidence["calibrated"]:
         acoustic["priority_gaps"] = [

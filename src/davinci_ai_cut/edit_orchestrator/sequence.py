@@ -38,7 +38,11 @@ def compose(bundle, tm, run, baseline, intent, track=None):
     local = validate_intent(intent)
     make = design
     if local:
-        from davinci_ai_cut.subtitle_style.local import design as make
+        from functools import partial
+
+        from davinci_ai_cut.subtitle_style.local import design as local_design
+
+        make = partial(local_design, speech="caption_source" in intent["protocol"])
 
     plan = make(bundle, tm, run, baseline, intent["style"])
     if "sizes" in intent:

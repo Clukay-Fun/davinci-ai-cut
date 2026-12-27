@@ -190,7 +190,14 @@ def material(bundle, tm, config, hashes):
             tm,
             srt=Path(bundle["script"]).suffix.lower() == ".srt",
             local=True,
+            speech="caption_source" in config,
         )
+        if "speech" in content:
+            transcript = {"text": "".join(t["text"] for t in content["tokens"])}
+            extra.update(
+                caption_source=config["caption_source"],
+                copy_role="校对参考。只按保留口播候选排版，不能补入未说出的文案。",
+            )
         layout = reference_style(dict(focus=[]), profile, dict(subtitle={}), [])
         cues, _ = pages(content, layout)
         require(cues, "无可安全排版的字幕页，请检查应有清单")
@@ -250,7 +257,11 @@ def translate(answer, bundle, tm, config, art, data, *, root=None):
     intent["grades"] = grades
     make = design
     if config.get("direction_schema") == "reference.2":
-        from davinci_ai_cut.subtitle_style.local import design as make
+        from functools import partial
+
+        from davinci_ai_cut.subtitle_style.local import design as local_design
+
+        make = partial(local_design, speech="caption_source" in config)
 
         from .intake import title_lock
         from .protocol import binding

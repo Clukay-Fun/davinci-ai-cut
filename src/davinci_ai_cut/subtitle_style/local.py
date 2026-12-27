@@ -212,6 +212,37 @@ def _join(cues, pending, blocked, style, fps, locks):
 
 
 def pages(content: dict, style: dict):
+    if "speech" in content:
+        from .spoken import pages as spoken_pages
+
+        # Preserve registered, exact visual timing only after checking the entire
+        # retained inventory. A single extra onset defeats whole-script reuse.
+        fit = style.get("cue_fit", {})
+        if (
+            fit.get("samples")
+            and not content["differences"]
+            and not content["speech"]["continuations"]
+            and all(c["anchored"] and c["span"] for c in content["cues"])
+            and [k for c in content["cues"] for k in c["token_ids"]]
+            == [t["id"] for t in content["tokens"]]
+            and [k for r in content["speech"]["runs"] for k in r["token_ids"]]
+            == [t["id"] for t in content["tokens"]]
+        ):
+            samples = validate_fit(fit)
+            if len(samples) == len(content["cues"]) and all(
+                samples.get(c["index"], {}).get("signature") == digest(c["script"])
+                for c in content["cues"]
+            ):
+                registered, notes = _aligned_pages(content, style)
+                if [k for c in registered for k in c["token_ids"]] == [
+                    t["id"] for t in content["tokens"]
+                ]:
+                    return registered, notes
+        return spoken_pages(content, style)
+    return _aligned_pages(content, style)
+
+
+def _aligned_pages(content, style):
     fit = style.get("cue_fit")
     samples = validate_fit(fit) if fit else {}
     original = {c["index"]: c for c in content["cues"]}
@@ -352,7 +383,7 @@ def pages(content: dict, style: dict):
     return result, warnings
 
 
-def design(bundle, tm, run, baseline, style):
+def design(bundle, tm, run, baseline, style, *, speech=False):
     _check(style, STYLE, "style")
     require("revision" not in style, "字幕局部计划不接收单项复验指令")
     require(
@@ -373,6 +404,7 @@ def design(bundle, tm, run, baseline, style):
         tm,
         srt=body.suffix.lower() == ".srt",
         local=True,
+        speech=speech,
     )
     tokens = {t["token_id"]: t for t in transcript["tokens"]}
     visible, warnings = pages(content, style)
@@ -403,8 +435,17 @@ def design(bundle, tm, run, baseline, style):
         )
         marks = []
         if index in animated:
-            marks = _onsets(page, tokens, tm, content["equivalents"])
-            if not marks or marks[0] != first or marks[-1] >= stop - 1:
+            marks = (
+                page["marks"]
+                if "marks" in page
+                else _onsets(page, tokens, tm, content["equivalents"])
+            )
+            if (
+                not marks
+                or marks[0] != first
+                or marks[-1] >= stop - 1
+                or ("marks" in page and stop - marks[-1] < tm.fps / 5)
+            ):
                 warnings.append(
                     dict(line=page["line"], cue=index, display="static", reason="onset_evidence")
                 )

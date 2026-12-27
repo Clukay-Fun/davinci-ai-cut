@@ -107,6 +107,7 @@ def build_content(
     *,
     srt: bool = False,
     local: bool = False,
+    speech: bool = False,
 ) -> dict:
     """Freeze the denominator before selecting any objects. UTF-8 offsets refer to body text."""
     lines, facts = _source(script, srt)
@@ -151,7 +152,7 @@ def build_content(
         grouped[c["line"]].append(cue)
     for line in lines:
         _locate(line["text"], grouped[line["line"]])
-    return dict(
+    content = dict(
         lines=lines,
         facts=facts,
         tokens=tokens,
@@ -161,6 +162,13 @@ def build_content(
         equivalents=alignment.get("normalized_equivalents", []),
         max_gap_ms=alignment["max_gap_ms"],
     )
+    if speech:
+        from .quality import _speech_regions
+        from .retained import freeze
+
+        require(local, "口播清单需要保留原片与剪后坐标")
+        content["speech"] = freeze(content, tm, _speech_regions(transcript, tm))
+    return content
 
 
 def _target(op, row, cues, gap, disputed):
@@ -451,6 +459,11 @@ def assess_content(content: dict, plan: dict, issues: list) -> dict:
 
     def issue(severity, code, detail):
         issues.append(dict(severity=severity, code=code, detail=detail))
+
+    if "speech" in content:
+        from .retained import assess
+
+        return assess(content, plan, issue)
 
     rows = {r["line"]: r for r in content["lines"]}
     by_id = {c["index"]: c for c in content["cues"]}

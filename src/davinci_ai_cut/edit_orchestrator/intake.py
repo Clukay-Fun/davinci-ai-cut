@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 from davinci_ai_cut.common.outputs import write_outputs
 
 from .baseline import admit, fingerprint, fingerprints, load, require, verified_bytes
+from .retained import SOURCE
 from .store import private, publish
 
 
@@ -152,7 +153,10 @@ def prepare(folder, config):
         if not srt.exists():
             bundle["srt"] = None
     hashes, tm = admit(bundle)
-    require(bundle["srt"], "缺少可靠原文时间，保留差异报告，停止自动成片")
+    require(
+        config.get("caption_source") == SOURCE or bundle["srt"],
+        "缺少可靠原文时间，保留差异报告，停止自动成片",
+    )
     require(snapshot(config) == config["snapshot"], "准备期间输入已改变")
     if not path.exists():
         publish(path, dict(bundle=bundle, hashes=hashes))
@@ -222,6 +226,7 @@ def options(args):
         require_title=bool(title or getattr(args, "require_title", False)),
         title_input=source,
         direction_schema="reference.2",
+        caption_source=SOURCE,
         style_profile=binding,
         retries=args.retries,
         allow_model=True,

@@ -5,11 +5,15 @@ from fractions import Fraction
 from davinci_ai_cut.common.srt import format_timestamp
 
 from .baseline import digest, load, require
+from .retained import SOURCE
 from .store import publish_text
 
 
 def binding(req):
-    return dict(schema="reference.2", requirements=digest(req), title_input=req["title"]["source"])
+    p = dict(schema="reference.2", requirements=digest(req), title_input=req["title"]["source"])
+    if "speech" in req["content"]:
+        p["caption_source"] = req["content"]["speech"]["schema"]
+    return p
 
 
 def validate_intent(intent):
@@ -21,7 +25,8 @@ def validate_intent(intent):
 
     p = intent["protocol"]
     require(
-        set(p) == {"schema", "requirements", "title_input"}
+        set(p) - {"caption_source"} == {"schema", "requirements", "title_input"}
+        and ("caption_source" not in p or p["caption_source"] == SOURCE)
         and p["schema"] == "reference.2"
         and fullmatch("[a-f0-9]{64}", p["requirements"])
         and "profile_sha256" in art,
