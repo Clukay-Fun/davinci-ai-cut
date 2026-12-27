@@ -452,7 +452,7 @@ if args[1] == "call" {
       of: "--@colors", with: try String(contentsOf: file, encoding: .utf8))
   }
   let body = program.split(separator: "\n").filter {
-    !$0.hasPrefix("--")
+    !$0.trimmingCharacters(in: .whitespaces).hasPrefix("--")
   }.joined(separator: " ")
   let line = "do local q=" + literal(q) + " " + body + " end"
   print(send(line, "DAC2/" + request + "/"))
