@@ -383,7 +383,7 @@ def _aligned_pages(content, style):
     return result, warnings
 
 
-def design(bundle, tm, run, baseline, style, *, speech=False):
+def design(bundle, tm, run, baseline, style, *, speech=False, reflow_ids=()):
     _check(style, STYLE, "style")
     require("revision" not in style, "字幕局部计划不接收单项复验指令")
     require(
@@ -408,6 +408,10 @@ def design(bundle, tm, run, baseline, style, *, speech=False):
     )
     tokens = {t["token_id"]: t for t in transcript["tokens"]}
     visible, warnings = pages(content, style)
+    if reflow_ids:
+        from davinci_ai_cut.edit_orchestrator.repair_plan import reflow
+
+        visible = reflow(content, visible, reflow_ids)
     eligible = {c["index"] for c in visible if not c["review"]}
     animated = set(style["animated"])
     focus = {f["cue"]: f for f in style["focus"]}
@@ -434,7 +438,7 @@ def design(bundle, tm, run, baseline, style, *, speech=False):
             "字幕分页越过剪口",
         )
         marks = []
-        if index in animated:
+        if index in animated and "reflow_of" not in page:
             marks = (
                 page["marks"]
                 if "marks" in page
@@ -464,6 +468,7 @@ def design(bundle, tm, run, baseline, style, *, speech=False):
         ops.append(
             dict(
                 id=f"cue-{index}",
+                **({"reflow_of": page["reflow_of"]} if "reflow_of" in page else {}),
                 action="fusion.caption",
                 cue=index,
                 segment=page["segment_index"],

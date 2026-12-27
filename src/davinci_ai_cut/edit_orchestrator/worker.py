@@ -107,7 +107,9 @@ def handle(args, root):
     if args.operation == "start":
         from davinci_ai_cut.portrait_enhance.transfer import VERSION
 
-        initialize(root, options(args) | dict(visual_transfer=VERSION))
+        from .repair_plan import VERSION as REPAIR
+
+        initialize(root, options(args) | dict(visual_transfer=VERSION, repair_protocol=REPAIR))
     result = status(root) if args.operation == "status" else launch(root)
     print(canonical(result), flush=True)
     return int(result["state"] == "stopped") * 2
@@ -225,6 +227,9 @@ def execute(root, version, previous, bundle, intent, limit):
     for attempt in range(limit + 1):
         path = root / f"cut-{version}-{attempt}"
         abandoned = root / f"abandoned-{version}-{attempt}.json"
+        guarded = version != 0 and "assembly" in intent
+        if guarded:
+            require(attempt == 0 and not abandoned.exists(), "修订不可隔离重放")
         if abandoned.exists():
             continue
         if not path.exists():
@@ -236,17 +241,31 @@ def execute(root, version, previous, bundle, intent, limit):
             "版本输入或计划与已受理请求不符",
         )
         driver.context(path, s)
+        if guarded:
+            from . import transaction
+
+            transaction.authorize(root, version, previous, path)
         while s["phase"] != "done":
+            if guarded:
+                require(
+                    not s.get("partial")
+                    and s["status"] not in ("inflight", "retry")
+                    and (s["status"] != "waiting" or s["phase"] == "bind"),
+                    "修订写入状态未知",
+                )
             require(s["status"] != "stopped", f"{path.name} {s['phase']} {s.get('error')}")
             try:
                 environment(root, path, previous, s)
                 record(root, "execute", cut=path.name, phase=s["phase"], project=s["project"])
                 s = driver.advance(path)
                 if s["status"] == "waiting":
+                    require(not guarded, "修订命令未取得确定回执，停止重试")
                     raise bridge.Waiting(s["error"])
                 if s["status"] == "rendering":
                     time.sleep(5)
             except Restart as exc:
+                if guarded:
+                    raise ValueError("修订中断，不允许重建") from exc
                 publish(abandoned, dict(reason=str(exc), project=s["project"], phase=s["phase"]))
                 record(root, "isolated", cut=path.name, reason=str(exc))
                 break
@@ -388,6 +407,7 @@ def _run(root):
         fallback = reduce_effects(current(failed), selection["intent"])
         if not fallback:
             raise
+        original = selection["intent"]
         selection = dict(
             selection,
             intent=fallback,
@@ -405,7 +425,14 @@ def _run(root):
             ],
         )
         record(root, "degraded", cut=failed.name, reason=current(failed)["error"])
-        first = execute(root, "safe", failed, bundle, fallback, config["retries"])
+        if "repair_protocol" in requirements:
+            from . import transaction
+
+            first = transaction.fallback(
+                root, failed, requirements, original, fallback, bundle, config["retries"], execute
+            )
+        else:
+            first = execute(root, "safe", failed, bundle, fallback, config["retries"])
     from .review import finish
 
     result = finish(

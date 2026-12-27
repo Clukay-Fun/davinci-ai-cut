@@ -401,7 +401,7 @@ def test_current_local_plan_is_bound_at_start_and_keeps_legacy_prompt(monkeypatc
     monkeypatch.setattr(worker, "initialize", lambda root, cfg: seen.append(cfg))
     monkeypatch.setattr(worker, "launch", lambda root: dict(state="queued"))
     assert worker.handle(SimpleNamespace(operation="start"), tmp_path) == 0
-    assert seen == [dict(old="value", visual_transfer=transfer.VERSION)]
+    assert seen == [dict(old="value", visual_transfer=transfer.VERSION, repair_protocol="repair.1")]
     assert director.brief_for({}) == director.BRIEF
     assert "current_visual" in director.brief_for(dict(current_visual={}))
 

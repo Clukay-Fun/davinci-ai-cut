@@ -49,7 +49,7 @@ findings 每项引用实际所见的帧号和该时间范围内的 objects.id，
 无关审美意图不触发修改。全片标题不能自动重写，单独列待核。短句记录所见与依据。"""
 
 
-def sample(plan, tm, ranges):
+def sample(plan, tm, ranges, *, repair=False):
     stop = segments(tm)[-1][1]
     pins = {i for a, b in ranges for i in (a - 1, a, (a + b) // 2, b - 1, b) if 0 <= i < stop}
     mids = [
@@ -63,6 +63,9 @@ def sample(plan, tm, ranges):
         for f in (o["start"], (o["start"] + o["end"]) // 2, o["end"] - 1)
     }
     count = min(15, stop // 10)
+    if repair and len(pins) > count:
+        essential = {f for a, b in ranges for f in (a, (a + b) // 2, b - 1)}
+        pins = essential | set(spread(pins - essential, max(0, count - len(essential))))
     require(count >= len(pins) and count > 0, "不能充分抽查修订区")
     if plan.get("headlines") and plan.get("cards"):
         # Prioritize active comparisons, while retaining room for cuts and speech.
@@ -91,7 +94,17 @@ def inspect(cut, tm, previous=None, ranges=(), style_profile=None, *, evidence=N
         report["source"]["source_file_sha256"] == state["artifacts"]["after"]["sha256"],
         "视频审查引用其他版本",
     )
-    frames = sample(plan, tm, ranges)
+    audit_data = None
+    brief = BRIEF
+    if "assembly" in plan.get("intent", {}):
+        from . import repair_audit
+
+        require(style_profile is not None, "受限修订必须提供参考规范")
+        audit_data = repair_audit.prepare(cut, evidence, plan, state, report)
+        frames = sample(plan, tm, repair_audit.intervals(plan, audit_data, ranges), repair=True)
+        brief += repair_audit.INSTRUCTIONS
+    else:
+        frames = sample(plan, tm, ranges)
     targets = {}
     for key, o in objects(plan).items():
         if not any(o["start"] <= f < o["end"] for f in frames):
@@ -139,6 +152,12 @@ def inspect(cut, tm, previous=None, ranges=(), style_profile=None, *, evidence=N
         data["rendered_copy"] = [
             "".join(v["text"] for v in c["layers"]) for c in plan["operations"]
         ]
+    if audit_data is not None:
+        data["audit"] = audit_data
+        for key in audit_data["absent"]:
+            entry = audit_data["expected"][key]
+            if any(entry["start"] <= f < entry["end"] for f in frames):
+                targets[key] = entry | dict(absent=True)
     samples = [Sample(path, frames, state["artifacts"]["after"])]
     if previous:
         samples.append(
@@ -149,7 +168,7 @@ def inspect(cut, tm, previous=None, ranges=(), style_profile=None, *, evidence=N
             result = ask(
                 evidence / f"critic-{attempt}.json",
                 "review",
-                BRIEF,
+                brief,
                 data | dict(attempt=attempt),
                 REVIEW,
                 samples,
@@ -196,8 +215,44 @@ def blocked(report):
 
 def finish(root, first, bundle, tm, selection, limit, execute, record, *, style_profile=None):
     cut = first
-    history = []
     record(root, "review", cut=cut.name)
+    if "assembly" in selection.get("intent", {}):
+        from . import transaction
+
+        cut, report, history = transaction.run(
+            root, first, bundle, tm, limit, execute, record, style_profile
+        )
+    else:
+        cut, report, history = _legacy(root, cut, bundle, tm, limit, execute, record, style_profile)
+    state = current(cut)
+    _, _, plan = context(cut, state)
+    require(fingerprints(bundle) == load(root / "admitted.json")["hashes"], "交付前原始文件变化")
+    require(not plan.get("sound") or plan["sound"]["mode"] == "licensed", "不得交付校准音")
+    return dict(
+        cut=cut.name,
+        project=state["project"],
+        plan=state["plan"],
+        font=plan["style"]["font"],
+        face=plan["style"]["face"],
+        media=str(cut / "media"),
+        drp=str(cut / "backup.drp"),
+        original=str(cut / "after.mp4"),
+        mixed=str(cut / "mixed.mp4") if plan.get("sound") else None,
+        listen="pending",
+        review=report,
+        revision_history=history,
+        artifacts=state["artifacts"],
+        script_origin=bundle["script_origin"],
+        warnings=plan["review"],
+        proof=state["proof"],
+        degraded=selection["degraded"] + plan["skipped"],
+        pending=["原声完整性、剪口、音画与字幕同步", "实际听感", "自然度与整体可用性"],
+        release="manual_review_required",
+    )
+
+
+def _legacy(root, cut, bundle, tm, limit, execute, record, style_profile):
+    history = []
     report = inspect(cut, tm, None, (), style_profile)
     for version in (1, 2):
         if report["verdict"] != "revise" or blocked(report):
@@ -241,28 +296,4 @@ def finish(root, first, bundle, tm, selection, limit, execute, record, *, style_
             break
         cut, report = other, review
     require(not blocked(report), "独立审片报告核心风险，停止交付")
-    state = current(cut)
-    _, _, plan = context(cut, state)
-    require(fingerprints(bundle) == load(root / "admitted.json")["hashes"], "交付前原始文件变化")
-    require(not plan.get("sound") or plan["sound"]["mode"] == "licensed", "不得交付校准音")
-    return dict(
-        cut=cut.name,
-        project=state["project"],
-        plan=state["plan"],
-        font=plan["style"]["font"],
-        face=plan["style"]["face"],
-        media=str(cut / "media"),
-        drp=str(cut / "backup.drp"),
-        original=str(cut / "after.mp4"),
-        mixed=str(cut / "mixed.mp4") if plan.get("sound") else None,
-        listen="pending",
-        review=report,
-        revision_history=history,
-        artifacts=state["artifacts"],
-        script_origin=bundle["script_origin"],
-        warnings=plan["review"],
-        proof=state["proof"],
-        degraded=selection["degraded"] + plan["skipped"],
-        pending=["原声完整性、剪口、音画与字幕同步", "实际听感", "自然度与整体可用性"],
-        release="manual_review_required",
-    )
+    return cut, report, history

@@ -289,6 +289,10 @@ def translate(answer, bundle, tm, config, art, data, *, root=None):
             )
             intent["transfer"] = req["visual"]["controls"]
     ops = make(bundle, tm, "check", "check", answer["style"])["operations"]
+    if "repair" in intent.get("protocol", {}):
+        from .repair_plan import index
+
+        intent["assembly"] = index(ops, intent)
     degraded = list(intent.get("transfer", {}).get("skipped", []))
     if profile.get("registered"):
         from davinci_ai_cut.reference_style.calibration import bind

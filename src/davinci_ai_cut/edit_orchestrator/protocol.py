@@ -13,12 +13,23 @@ def binding(req):
     p = dict(schema="reference.2", requirements=digest(req), title_input=req["title"]["source"])
     if "speech" in req["content"]:
         p["caption_source"] = req["content"]["speech"]["schema"]
+    if "repair_protocol" in req:
+        p["repair"] = req["repair_protocol"]
     if "visual" in req:
         p["adaptation"] = req["visual"]["evidence"]
     return p
 
 
 def validate_intent(intent):
+    from .repair_plan import VERSION, validate
+
+    require(("assembly" in intent) == ("repair" in intent.get("protocol", {})), "修订协议缺失")
+    if "assembly" in intent:
+        require(
+            intent["protocol"]["repair"] == VERSION and "caption_source" in intent["protocol"],
+            "修订版本不符",
+        )
+        validate(intent)
     art = intent.get("art", {})
     if "protocol" not in intent:
         require("locked_title" not in art, "旧计划不接受锁定标题")
@@ -28,7 +39,8 @@ def validate_intent(intent):
 
     p = intent["protocol"]
     require(
-        set(p) - {"caption_source", "adaptation"} == {"schema", "requirements", "title_input"}
+        set(p) - {"caption_source", "adaptation", "repair"}
+        == {"schema", "requirements", "title_input"}
         and ("caption_source" not in p or p["caption_source"] == SOURCE)
         and ("adaptation" in p) == ("transfer" in intent)
         and (
@@ -105,7 +117,13 @@ def expected_cues(req, plan):
         return req["content"]["cues"]
     from davinci_ai_cut.subtitle_style.local import pages
 
-    return pages(req["content"], plan["style"])[0]
+    from .repair_plan import reflow
+
+    return reflow(
+        req["content"],
+        pages(req["content"], plan["style"])[0],
+        plan["intent"].get("assembly", {}).get("reflow", []),
+    )
 
 
 def sample_script(cut, plan, original, *, create=False):
