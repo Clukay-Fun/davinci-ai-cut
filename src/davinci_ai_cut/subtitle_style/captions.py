@@ -106,11 +106,13 @@ def _rows(cue, style, focus, times, first, stop, aspect):
     size = min(style["size"], 0.78 / (0.56 * max(widths)))
     if len(rows) > 2 or size < 0.038 or any(ord(c) < 32 for r in rows for c in r):
         return []
+    tracking = style.get("tracking") == "active_word"
+    leading = 0.28 if tracking else 0.37
     result = []
     offset = 0
     for row_num, (row, width) in enumerate(zip(rows, widths, strict=True)):
         x = 0.5 - width * size * 0.56 / 2
-        y = style["y"] + (len(rows) - 1 - 2 * row_num) * size * aspect * 0.37 * scale
+        y = style["y"] + (len(rows) - 1 - 2 * row_num) * size * aspect * leading * scale
         pieces = row.partition(word) if word and word in row else (row, "", "")
         for i, piece in enumerate(pieces):
             if not piece:
@@ -133,10 +135,14 @@ def _rows(cue, style, focus, times, first, stop, aspect):
                     fill=style["accent" if highlight else "fill"],
                     highlight=int(highlight),
                     start=start,
-                    reveal=points if len(points) > 1 else [],
+                    reveal=points if tracking or len(points) > 1 else [],
                 )
             )
             offset += len(piece)
+            if tracking and points:
+                # Keep the white row visible. Its accent ends on the next distinct
+                # token, even when one spoken group straddles the line break.
+                result[-1]["active_end"] = next((t for t in times[offset:] if t > onsets[-1]), stop)
             x += w
     return result
 
@@ -146,6 +152,7 @@ def layout(tm, report, tokens, lines, style):
     require(len(set(style["animated"])) == len(style["animated"]), "逐字指令重复")
     focus = {f["cue"]: f for f in style["focus"]}
     require(len(focus) == len(style["focus"]), "强调指令重复")
+    require(not (style.get("tracking") and focus), "跟读强调与固定强调不可重叠")
     grouped = defaultdict(list)
     issues = defaultdict(list)
     for d in report["differences"]:

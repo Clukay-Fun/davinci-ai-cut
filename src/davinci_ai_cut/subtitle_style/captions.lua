@@ -48,7 +48,9 @@ local function captions(timeline)
         check(not new or create,"missing_comp")
         local comp
         local activate=new or (change and (function()
-            if q.testPortrait or q.replaceImage then return false end
+            -- A full-length Theme is the current item on V2. The verified V1
+            -- composition is already bound. Do not enter the overlaid title.
+            if q.headline or q.testPortrait or q.replaceImage then return false end
             for _,row in ipairs(rows) do if row.cue==style.revision.cue then return true end end
             return false
         end)())
@@ -99,6 +101,20 @@ local function captions(timeline)
                 col=col+2
                 chain=n
             end
+            local function text(id,v,ink,accent)
+                local n=node("TextPlus",id.."Text",-1)
+                n.Font=style.font
+                n.Style=style.face
+                n.StyledText=v.text
+                n.Center={v.x,v.y}
+                n.Enabled2=accent and 0 or 1
+                n.Enabled3=not accent and style.shadow>0 and 1 or 0
+                color(n,ink)
+                if v.zoom>1 then
+                    spline(n,"Size",{[v.start]=v.size,[v.start+2]=v.size*v.zoom,[v.start+5]=v.size})
+                else n.Size=v.size end
+                return n
+            end
             for _,m in ipairs(moves) do
                 chain=moveLayer(m,node,comp,chain,offset,spline)
                 col=col+2
@@ -142,28 +158,24 @@ local function captions(timeline)
                 end
                 for j,v in ipairs(row.layers) do
                     local id=name(row,j)
-                    local n=node("TextPlus",id.."Text",-1)
-                    n.Font=style.font
-                    n.Style=style.face
-                    n.StyledText=v.text
-                    n.Center={v.x,v.y}
-                    n.Enabled2=1
-                    n.Enabled3=style.shadow>0 and 1 or 0
-                    color(n,v.fill)
-                    if v.zoom>1 then
-                        spline(n,"Size",{[v.start]=v.size,[v.start+2]=v.size*v.zoom,[v.start+5]=v.size})
-                    else n.Size=v.size end
+                    local n=text(id,v,v.fill,false)
+                    local starts,ends={},{}
                     if #v.reveal>0 then
-                        local keys={}
-                        local prev=0
+                        local left,right=0,0
                         for _,p in ipairs(v.reveal) do
-                            keys[p[1]-1]=prev
-                            keys[p[1]]=p[2]
-                            prev=p[2]
+                            starts[p[1]-1],ends[p[1]-1]=left,right
+                            left,right=right,p[2]
+                            starts[p[1]],ends[p[1]]=left,right
                         end
-                        spline(n,"End",keys)
+                        spline(n,"End",ends)
                     end
                     overlay(n,id,v.start,row["end"])
+                    if v.active_end then
+                        local active=text(id.."Active",v,style.accent,true)
+                        spline(active,"Start",starts)
+                        spline(active,"End",ends)
+                        overlay(active,id.."Active",v.start,v.active_end)
+                    end
                 end
             end
             output.Input=chain.Output
@@ -235,6 +247,28 @@ local function captions(timeline)
                     if change and verifyColor(n,at,v.fill) then color(n,expected) end
                 end
                 check(verifyColor(n,at,expected),"fill")
+                if v.active_end then
+                    local active=check(comp:FindTool(id.."ActiveText"),"missing_active_word")
+                    gate(id.."Active",active.Name,v.start,v.active_end)
+                    local function verifyWord(f,left,right)
+                        local t=f+offset
+                        check(same(active:GetInput("Start",t),left) and same(active:GetInput("End",t),right) and same(n:GetInput("End",t),right),"active_window")
+                        check(verifyColor(active,t,style.accent),"active_color")
+                    end
+                    for _,t in ipairs({at,v.active_end-1+offset}) do
+                        local pos=active:GetInput("Center",t)
+                        local base=n:GetInput("Center",t)
+                        check(active:GetInput("StyledText",t)==v.text and active:GetInput("Font",t)==style.font and active:GetInput("Style",t)==style.face,"active_copy")
+                        check(same(active:GetInput("Size",t),v.size) and same(pos[1],v.x) and same(pos[2],v.y) and same(base[1],v.x) and same(base[2],v.y),"active_layout")
+                    end
+                    local left,right=0,0
+                    for _,p in ipairs(v.reveal) do
+                        if p[1]>v.start then verifyWord(p[1]-1,left,right) end
+                        left,right=right,p[2]
+                        verifyWord(p[1],left,right)
+                    end
+                    verifyWord(v.active_end-1,left,right)
+                end
                 out.layers=out.layers+1
             end
             out.captions=out.captions+1

@@ -92,3 +92,16 @@ def test_brief_lists_only_verified_delivery_assets_and_preserves_prior_text(tmp_
     with pytest.raises(ValueError, match="交付摘要冲突"):
         handoff.write_brief(tmp_path, result | dict(mixed="cut-1-0/mixed.mp4"))
     assert report.read_text() == text
+
+
+def test_delivery_preserves_local_reference_profile(tmp_path):
+    source = tmp_path / "核对 #1.json"
+    source.write_bytes(b'{ "schema_version": 1 }\r\n')
+    identity = handoff.fingerprint(source)
+    publish(tmp_path / "job.json", dict(style_profile=dict(path=str(source), identity=identity)))
+    copy = tmp_path / handoff.deliver_profile(tmp_path, identity)
+    assert copy.read_bytes() == source.read_bytes()
+    copy.write_bytes(b"existing")
+    with pytest.raises(ValueError, match="指纹"):
+        handoff.deliver_profile(tmp_path, identity)
+    assert copy.read_bytes() == b"existing"

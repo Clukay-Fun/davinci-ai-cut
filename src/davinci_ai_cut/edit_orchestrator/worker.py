@@ -11,7 +11,7 @@ from pathlib import Path
 
 from . import bridge, driver
 from .baseline import canonical, digest, load, require
-from .intake import options, prepare
+from .intake import options, prepare, reference
 from .store import admission, current, private, publish, records, submit, writer
 
 
@@ -292,6 +292,7 @@ def run(root):
 
     config = load(root / "job.json")
     require(config["allow_model"] is True, "缺少模型授权")
+    reference(config)
     record(root, "intake")
     bundle, tm = prepare(root, config)
     record(root, "direct")
@@ -305,48 +306,37 @@ def run(root):
     attempt = selection["attempt"]
     require(type(attempt) is int and 0 <= attempt < 3, "导演重试记录无效")
     trace = load(root / f"director-{attempt}.json")
-    metadata = dict(attempt=attempt)
-    art = None
-    if "design_attempt" in selection:
-        from .director import material
-        from .visual import direct_art
+    from .director import BRIEF, REFERENCE_DIRECT, material
+    from .model import ask
+    from .visual import direct_art
 
-        admitted = load(root / "admitted.json")
-        data = material(bundle, tm, config, admitted["hashes"])
-        art, design_attempt = direct_art(
-            root,
-            data,
-            source_sample(root, bundle, tm, data),
-            config.get("require_title", False),
-            tm,
-            config.get("direction_schema", "1.0"),
-        )
-        metadata["design_attempt"] = design_attempt
-        from .director import BRIEF, DIRECT
-        from .model import ask
-
-        expected = data | dict(
-            visual_design=art, validation_error=trace["data"]["validation_error"]
-        )
-        require(
-            trace["data"] == expected and selection["design_attempt"] == design_attempt,
-            "整片设计与逐段决策不符",
-        )
-        ask(
-            root / f"director-{attempt}.json",
-            "ai-director",
-            BRIEF,
-            expected,
-            DIRECT,
-            [source_sample(root, bundle, tm, data)],
-        )
-    else:
-        require("require_title" not in config, "缺少全片设计")
+    require("design_attempt" in selection, "无样片适配记录，不能复用旧导演结果")
+    admitted = load(root / "admitted.json")
+    data = material(bundle, tm, config, admitted["hashes"])
+    sample = source_sample(root, bundle, tm, data)
+    art, design_attempt = direct_art(
+        root, data, sample, config["require_title"], tm, config["direction_schema"]
+    )
+    metadata = dict(attempt=attempt, design_attempt=design_attempt)
+    expected = data | dict(visual_design=art, validation_error=trace["data"]["validation_error"])
+    require(
+        trace["data"] == expected and selection["design_attempt"] == design_attempt,
+        "样片适配与逐段决策不符",
+    )
+    ask(
+        root / f"director-{attempt}.json",
+        "ai-director",
+        BRIEF,
+        expected,
+        REFERENCE_DIRECT,
+        [sample],
+    )
     require(
         trace["role"] == "ai-director"
         and trace["response"]["ticket"] == trace["ticket"]
-        and trace["evidence"] == [source_sample(root, bundle, tm, trace["data"]).evidence()]
-        and selection == translate(trace["response"]["result"], bundle, tm, config, art) | metadata,
+        and trace["evidence"] == [sample.evidence()]
+        and selection
+        == translate(trace["response"]["result"], bundle, tm, config, art, data) | metadata,
         "导演版本冲突",
     )
     previous = Path(config["previous"]) if config["previous"] else None
@@ -380,9 +370,21 @@ def run(root):
         first = execute(root, "safe", failed, bundle, fallback, config["retries"])
     from .review import finish
 
-    result = finish(root, first, bundle, tm, selection, config["retries"], execute, record)
+    result = finish(
+        root,
+        first,
+        bundle,
+        tm,
+        selection,
+        config["retries"],
+        execute,
+        record,
+        style_profile=reference(config),
+    )
     from .handoff import audit, write_brief
 
+    require(reference(config) == data["style_profile"], "Style Profile 在执行期间发生变化")
+    result["style_profile"] = config["style_profile"]["identity"]
     audit(root, result, tm)
     report = root / "delivery.json"
     if not report.exists():

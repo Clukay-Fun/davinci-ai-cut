@@ -33,8 +33,9 @@
     "y": {
       "type": "number",
       "minimum": 0.17,
-      "maximum": 0.34
+      "maximum": 0.46
     },
+    "tracking": {"type": "string", "const": "active_word"},
     "fill": {
       "type": "string",
       "pattern": "^#[0-9A-Fa-f]{6}$"

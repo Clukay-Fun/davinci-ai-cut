@@ -152,6 +152,32 @@ local function render(p,t)
     out.render=status
     check(status=="Complete" or status=="Ready" or status=="Rendering","render_failed")
 end
+-- Resolve 21 can show the right MediaIn range in memory yet persist a stale
+-- GlobalOut after importing a composition. Reassert only a fully matched range.
+local function syncMediaRanges(t)
+    local function verify(input,a,s)
+        local first,last=a.COMPN_GlobalStart,a.COMPN_GlobalEnd
+        check(first==-s[3] and a.COMPN_RenderStart==0 and a.COMPN_RenderEnd==s[2]-s[1]-1 and last>=a.COMPN_RenderEnd,"source_range")
+        check(input:GetInput("GlobalIn",0)==first and input:GetInput("GlobalOut",0)==last and input:GetInput("ClipTimeStart",0)==first and input:GetInput("ClipTimeEnd",0)==last,"media_in_time")
+    end
+    local entries={}
+    for i,item in ipairs(t:GetItemListInTrack("video",1)) do
+        if item:GetFusionCompCount()>0 then
+            check(item:GetFusionCompCount()==1,"ambiguous_comp")
+            local comp=check(item:GetFusionCompByIndex(1),"missing_comp")
+            local input=check(comp:FindTool("MediaIn1"),"missing_source")
+            local a=comp:GetAttrs()
+            verify(input,a,q.spans[i])
+            entries[#entries+1]={input,comp,a.COMPN_GlobalEnd,q.spans[i]}
+        end
+    end
+    check(#entries>0,"no_compositions")
+    for _,entry in ipairs(entries) do
+        entry[1]:SetInput("GlobalOut",entry[3])
+        verify(entry[1],entry[2]:GetAttrs(),entry[4])
+    end
+    out.syncedInputs=#entries
+end
 --@moves
 --@portraits
 --@motion
@@ -239,7 +265,7 @@ local function run()
     if not q.colors then grade(item) end
     if q.captions then captions(t) end
     if q.colors then colors(t) end
-    if q.headline then headline(p,t,false) end
+    if q.headline then headline(p,t,q.step=="apply") end
     if q.images then images(p,t) end
     if q.sound then sound(p,t) end
     if q.step=="layoutTrial" then
@@ -253,6 +279,7 @@ local function run()
         render(p,t)
     elseif q.step=="backup" or q.step=="checkpoint" then
         if not q.reuse then
+            if q.step=="backup" and q.captions then syncMediaRanges(t) end
             check(pm:SaveProject() and pm:ExportProject(q.project,q.drp,false),"backup")
         end
         out.exported=true

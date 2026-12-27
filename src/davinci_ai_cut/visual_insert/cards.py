@@ -77,6 +77,11 @@ def _theme_pair(plan, cues, card, index, boxes):
     for layer in cue["layers"]:
         lower = max(lower, layer["y"] + 0.38 * layer["size"] * layer["zoom"] + 0.01)
     upper = min(line["y"] - 0.38 * line["size"] for line in art["title"])
+    surface = art.get("surface", {})
+    if surface.get("shape") == "band" and surface["opacity"] > 0:
+        from davinci_ai_cut.edit_orchestrator.visual import BAND_HEIGHT
+
+        upper = min(upper, surface["center_y"] - BAND_HEIGHT / 2)
     gap = 0.066
     size = min(
         0.089,

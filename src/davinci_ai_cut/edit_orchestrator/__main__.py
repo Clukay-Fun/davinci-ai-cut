@@ -13,7 +13,7 @@ from .baseline import load, require
 
 def configure_parser(parser):
     commands = parser.add_subparsers(dest="operation", required=True)
-    auto = commands.add_parser("start", help="接管本机导演、执行与审片任务")
+    auto = commands.add_parser("start", help="按已核对的样片风格规范剪辑并独立审片")
     auto.add_argument("--inputs", type=Path, help="已校验的 V1 清单")
     auto.add_argument("--video", type=Path)
     auto.add_argument("--script", type=Path, help="拍摄原文")
@@ -24,15 +24,16 @@ def configure_parser(parser):
     )
     auto.add_argument("--model-dir", type=Path)
     auto.add_argument("--assets", type=Path, help="本机授权素材库 JSON")
+    auto.add_argument("--style-profile", type=Path, help="必填，已核对的 Style Profile JSON")
     auto.add_argument("--require-title", action="store_true", help="要求固定主题，无法取证时停止")
-    auto.add_argument("--preferences", default="", help="仅填写可交给导演的风格要求")
+    auto.add_argument("--preferences", default="", help="仅填写可交给模型的当期适配限制")
     auto.add_argument("--from-task", type=Path)
     auto.add_argument("--retries", type=int, default=2)
     auto.add_argument(
         "--allow-model",
         action="store_true",
         required=True,
-        help="允许向 Codex CLI 提供文案、转写和少量关键帧",
+        help="允许向 Codex CLI 提供当期文案、转写、少量关键帧和核验后的样式参数",
     )
     start = commands.add_parser("submit", help="核验 V1 输入并持久化安全控制任务")
     start.add_argument("--inputs", type=Path, required=True)

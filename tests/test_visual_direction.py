@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from davinci_ai_cut.edit_orchestrator import headline, review, sequence, visual
+from davinci_ai_cut.edit_orchestrator import driver, headline, review, sequence, visual
 from davinci_ai_cut.edit_orchestrator.plan import _check
 from davinci_ai_cut.fcpxml_builder import build_timeline_map
 from davinci_ai_cut.visual_insert.cards import cards
@@ -169,26 +169,21 @@ def test_title_receipt_must_be_independent_and_bound_to_first_readback():
             sequence.readback(request, receipt | change)
 
 
-def test_technical_result_alone_cannot_satisfy_blind_critique():
+def test_reference_review_requires_content_and_render_verification():
     report = dict(observation="未见遮挡", unseen="连续动态未核对", verdict="keep", findings=[])
     with pytest.raises(ValueError):
         _check(report, review.REVIEW)
-    opinion = dict(
-        finish="待改进",
-        template="底板沉重",
-        duplication="标题复述字幕",
-        hierarchy="双焦点",
-        harmony="上下抢读",
-        consistency="字色统一",
-        information="无新增事实",
-        rhythm="静帧不足以确认",
-        mobile="正文偏小",
-        judgment="reject",
+    checks = dict(
+        fidelity="标题色与样片一致",
+        content="当前金额完整",
+        stability="抽帧未见主题跳位",
+        readability="小屏副标题偏小",
+        differences="手写字型用现有字族替代",
     )
-    _check(report | dict(aesthetics=opinion), review.REVIEW)
-    del opinion["duplication"]
+    _check(report | dict(verification=checks), review.REVIEW)
+    del checks["content"]
     with pytest.raises(ValueError):
-        _check(report | dict(aesthetics=opinion), review.REVIEW)
+        _check(report | dict(verification=checks), review.REVIEW)
 
 
 def test_opt_in_surface_and_canvas_guard():
@@ -258,6 +253,14 @@ def test_theme_allows_optional_transparent_comparison_and_critic_samples_it(monk
     assert both["headlines"] == plain["headlines"]
     assert both["operations"] == plain["operations"]
     assert both["cards"][0]["finish"] == "type" and not plain["cards"]
+    # A card might fit below the glyphs but intrude into a full-width band.
+    tight = deepcopy(both)
+    tight["intent"]["art"]["title"][0].update(y=0.852, size=0.1)
+    tight["screen"] = {"90": [0.25, 0.401, 0.6, 0.601]}
+    assert cards(tight, tm)[0]
+    tight["intent"]["art"]["surface"].update(shape="band", center_y=0.852)
+    fitted, omitted = cards(tight, tm)
+    assert not fitted and omitted[0]["reason"] == "theme_space"
     assert 90 in review.sample(both, tm, ())
     assert sequence.validate_sequence(both, {}, tm, "task", "base") == both
     both["cards"][0]["lines"][0]["y"] = 0.89
@@ -271,3 +274,37 @@ def test_surface_readback_requires_matching_blend_receipt():
     with pytest.raises(ValueError, match="标题回读"):
         sequence.readback(q, r)
     sequence.readback(q, r | dict(surfaceMode="blend"))
+
+
+def test_band_draft_is_activated_before_shading_and_bound_on_replay(tmp_path, monkeypatch):
+    monkeypatch.setattr(headline, "carrier", lambda *_: "local.mov")
+    op = dict(
+        schema_version="2.8",
+        style=ART["subtitle"],
+        moves=[],
+        operations=[CUES[1] | dict(layers=[])],
+        headlines=[dict(lines=[ROW | dict(backdrop=dict(center_y=0.85))])],
+    )
+    base = dict(objects="clips", timeline="source", origin="0", balance="neutral")
+    draft = base | dict(timeline="edit")
+    receipts = dict(
+        prepare=base,
+        duplicate=draft,
+        bind=dict(library="local", folder="", project="uid"),
+    )
+    state = dict(run="r", plan="p", project="task", status="ready", attempt=0, receipts=receipts)
+
+    def request(step):
+        return driver.request_for(
+            tmp_path, state | dict(phase=step), dict(video="v", fcpxml="x"), TM, op
+        )
+
+    create = request("apply")
+    assert create["headline"]["path"] == "local.mov" and "exportDir" not in create
+    assert create["active"] == "Edit" and create["surfaceMode"] == "blend"
+    receipts["apply"] = draft | dict(theme="draft_title,alpha")
+    export = request("materialize")
+    assert export["draftTheme"] == receipts["apply"]["theme"]
+    assert "themeIdentity" not in export and export["exportDir"]
+    del op["headlines"][0]["lines"][0]["backdrop"]
+    assert "headline" not in request("apply")

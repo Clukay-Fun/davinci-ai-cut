@@ -80,6 +80,75 @@ def _count(frame, box):
 ABOVE = bytes(int(x > 36) for x in range(256))
 
 
+def _band_box(bg):
+    y = 1 - bg["center_y"]
+    dy = bg["height"] / 2
+    return 0, max(0, int(H * (y - dy)) - 1), W, min(H, int(H * (y + dy)) + 2)
+
+
+def _band_ink(path, lines, box, frames):
+    """Require ink in each line separately. A changed background is insufficient."""
+    _, top, _, bottom = box
+    # Downsample at a higher resolution than the diff, preserving fine strokes.
+    width, height = W * 3, H * 3
+    size = width * (bottom - top) * 3 * 3
+    areas = []
+    for line in lines:
+        x, y = line["x"], 1 - line["y"]
+        dx = advance_width(line["text"], line["size"]) / 2
+        dy = 0.15 * line["size"]
+        left, right = max(0, int((x - dx) * width)), min(width, int((x + dx) * width) + 1)
+        a = max(0, int((y - dy) * height) - top * 3)
+        b = min((bottom - top) * 3, int((y + dy) * height) - top * 3 + 1)
+        masks = [
+            bytes(int(abs(x - channel) <= 65) for x in range(256))
+            for channel in bytes.fromhex(line["ink"][1:])
+        ]
+        areas.append((a, b, left, right, masks))
+    args = [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-xerror",
+        "-nostdin",
+        "-i",
+        str(path),
+        "-map",
+        "0:v:0",
+        "-vf",
+        f"scale={width}:{height}:flags=area,format=rgb24,crop=iw:{(bottom - top) * 3}:0:{top * 3}",
+        "-fps_mode",
+        "passthrough",
+        "-pix_fmt",
+        "rgb24",
+        "-f",
+        "rawvideo",
+        "-",
+    ]
+    minima = [size] * len(lines)
+    with subprocess.Popen(args, stdout=subprocess.PIPE) as proc:
+        try:
+            for frame in range(frames):
+                image = proc.stdout.read(size)
+                require(len(image) == size, "标题字色测量缺帧")
+                for n, (a, b, left, right, masks) in enumerate(areas):
+                    pixels = b"".join(
+                        image[(i * width + left) * 3 : (i * width + right) * 3] for i in range(a, b)
+                    )
+                    r, g, blue = (
+                        int.from_bytes(pixels[k::3].translate(mask), "little")
+                        for k, mask in enumerate(masks)
+                    )
+                    count = (r & g & blue).bit_count()
+                    require(count >= 12, f"标题第 {n + 1} 行缺少字色证据，帧 {frame}")
+                    minima[n] = min(minima[n], count)
+            require(not proc.stdout.read(1) and proc.wait() == 0, "标题字色测量帧数异常")
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+    return dict(frames=frames, min_pixels_per_line=minima, width=width, height=height)
+
+
 def compare(a, b, plan, frames, *, revision=False):
     ops = plan["operations"]
     proof = {}
@@ -97,15 +166,11 @@ def compare(a, b, plan, frames, *, revision=False):
             for f in range(first, last):
                 active.setdefault(f, []).append((key, _bounds(layer), stable))
     require(proof, "无可验证的字幕目标")
-    titles = (
-        []
-        if revision
-        else [
-            _bounds(line | dict(zoom=1))
-            for head in plan.get("headlines", [])
-            for line in head["lines"]
-        ]
-    )
+    heads = [] if revision else plan.get("headlines", [])
+    lines = [line for head in heads for line in head["lines"]]
+    titles = [_bounds(line | dict(zoom=1)) for line in lines]
+    bg = lines[0].get("backdrop", {}) if lines else {}
+    band = _band_box(bg) if "center_y" in bg else None
     title_hits = [0] * len(titles)
     control = 0
     maximum = 0
@@ -136,6 +201,8 @@ def compare(a, b, plan, frames, *, revision=False):
                 changed = sum(frame.translate(ABOVE))
                 if not revision and any(c["start"] <= f < c["end"] for c in plan.get("cards", ())):
                     changed -= _count(frame, (0, 0, W, H // 4))
+                elif band:
+                    changed -= _count(frame, band)
                 elif titles:
                     # Remove only measured glyph rectangles, never the full top band.
                     for box in titles:
@@ -150,6 +217,8 @@ def compare(a, b, plan, frames, *, revision=False):
     if titles:
         require(all(n == frames for n in title_hits), f"全局标题区域差异缺帧 {title_hits}/{frames}")
         evidence["title_region_frames"] = title_hits
+    if band:
+        evidence["title_ink"] = _band_ink(b, lines, band, frames)
     return evidence
 
 

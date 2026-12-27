@@ -1,6 +1,8 @@
-"""Blind preview observation, separate director response and version selection."""
+"""Independent reference conformity and technical checks on verified actual renders."""
 
-from .baseline import fingerprints, load, require
+from pathlib import Path
+
+from .baseline import fingerprints, load, require, verified_bytes
 from .director import spread
 from .driver import context
 from .intake import cli
@@ -10,17 +12,12 @@ from .revision import compare, objects, propose
 from .store import current, publish
 
 REVIEW = fields(
-    aesthetics=fields(
-        finish=string(),
-        template=string(),
-        duplication=string(),
-        hierarchy=string(),
-        harmony=string(),
-        consistency=string(),
-        information=string(),
-        rhythm=string(),
-        mobile=string(),
-        judgment=string("retain|improve|reject"),
+    verification=fields(
+        fidelity=string(),
+        content=string(),
+        stability=string(),
+        readability=string(),
+        differences=string(),
     ),
     observation=string(),
     unseen=string(),
@@ -31,24 +28,25 @@ REVIEW = fields(
             frame=number(0, 10000000, "integer"),
             observation=string(),
             confidence=number(0, 1),
-            impact=string("core|technical|taste"),
+            impact=string("core|technical|reference"),
             suggestion=string(),
         ),
         6,
     ),
 )
-BRIEF = """独立检查实际渲染结果。先看当前抽帧，未提供导演理由，不猜测。未提供声音，必须待复听。
-每格对应 frames 数组中的一个剪后帧，左闭右开。objects 列出对象及可修订范围。
-如有第二张图，为上版同帧，比较目标、前后邻帧和未改区。没有第二张图时不得 revert。
-检查实际信息层次、竖屏可读性、人物与图层位置、动作及剪口。每条意见引用可见帧和该帧的
-对象 id。仅一个具体可操作问题也可提出修订。无实质问题 keep，有局部问题 revise，
-前版更好或修改无改善 revert，确认有核心问题 block。不要为测试而强求修订。
-aesthetics 单独评价成片质感、模板痕迹、内容重复、层级、标题与字幕配合、颜色字体装饰一致、
-图卡理解增量、动态自然度和手机读感，每项给短句与样本依据。
-judgment 只评审美 retain、improve 或 reject。
-主题只是编辑摘要，核对全文与条件，检查与转折或收尾句的近义复述。标题修改保留人工意见。
-对同屏的主题和比较，分别核对数据角色、前后语境、字幕与人物净空及退场时机。缺少连续证据须说清。
-观察与建议每项不超过 150 字。findings 最多三条，id 须原样引用，confidence 在 0 到 1 之间。"""
+BRIEF = """独立检查实际渲染与已核对的 style_profile，不读导演理由，不按个人偏好选美。
+第一张图为本期成片，每格对应 frames 的剪后帧。若有第二张，为上一修订版同帧，只核修订效果。
+未提供连续视频、声音和样片原片，不能认证全段运动、听感、口型、逐帧一致或替用户验收。
+verification 分项填写。fidelity 比较参考参数与实见的标题位置、字阶、色彩、底板和字幕；
+content 对照本期全文与可见文字，核实金额、否定、条件、来源和是否照搬无关信息；
+stability 检查首尾、剪口、同一主体与图层稳定性；readability 检查字符完整、净空与手机读感；
+differences 说明可见偏差、不可验证和不能适配项。无档案只做技术核对并把还原度标为未知。
+字幕闪现、图卡替换等须区分单帧和连续证据。不能仅因渲染成功认定还原通过。
+有用的本期图卡须与主题、人物、字幕无干扰。无授权素材时不为追求还原而补入样片画面。
+findings 每项引用实际所见的帧号和该时间范围内的 objects.id，区间左闭右开。
+出现改写、误导、原声或剪口风险用 core 并 block，技术问题用 technical，参考偏差用 reference。
+仅在可由已支持动作定点修正且有可见证据时 revise；仅比较修订时可 revert；其余 keep。
+无关审美意图不触发修改。全片标题不能自动重写，单独列待核。短句记录所见与依据。"""
 
 
 def sample(plan, tm, ranges):
@@ -76,7 +74,7 @@ def sample(plan, tm, ranges):
     return sorted(frames | set(spread(set(mids) - frames, count - len(frames))))
 
 
-def inspect(cut, tm, previous=None, ranges=(), *, evidence=None):
+def inspect(cut, tm, previous=None, ranges=(), style_profile=None, *, evidence=None):
     # Independent rechecks keep the closed task and prior review records intact.
     evidence = evidence or cut
     state = current(cut)
@@ -108,6 +106,7 @@ def inspect(cut, tm, previous=None, ranges=(), *, evidence=None):
                 emphasis=[v["text"] for v in o["layers"] if v["highlight"]],
                 size=o["layers"][0]["size"],
                 animated=any(v["reveal"] for v in o["layers"]),
+                active_word=any("active_end" in v for v in o["layers"]),
             )
         if key.startswith(("push-", "motion-")):
             target["peak"] = max(k[1] for k in o["keys"])
@@ -115,8 +114,14 @@ def inspect(cut, tm, previous=None, ranges=(), *, evidence=None):
     data = dict(
         version=state["plan"], frames=frames, objects=targets, range=list(ranges), fps=str(tm.fps)
     )
-    if plan.get("headlines"):
-        data["full_copy"] = ["".join(v["text"] for v in c["layers"]) for c in plan["operations"]]
+    if style_profile is not None:
+        identity = load(cut / "fingerprints.json")["script"]
+        data["full_copy"] = verified_bytes(Path(bundle["script"]), identity).decode("utf-8-sig")
+        data["style_profile"] = style_profile
+    else:
+        data["rendered_copy"] = [
+            "".join(v["text"] for v in c["layers"]) for c in plan["operations"]
+        ]
     samples = [Sample(path, frames, state["artifacts"]["after"])]
     if previous:
         samples.append(
@@ -172,11 +177,11 @@ def blocked(report):
     return report["verdict"] == "block" or any(x["impact"] == "core" for x in report["findings"])
 
 
-def finish(root, first, bundle, tm, selection, limit, execute, record):
+def finish(root, first, bundle, tm, selection, limit, execute, record, *, style_profile=None):
     cut = first
     history = []
     record(root, "review", cut=cut.name)
-    report = inspect(cut, tm)
+    report = inspect(cut, tm, None, (), style_profile)
     for version in (1, 2):
         if report["verdict"] != "revise" or blocked(report):
             break
@@ -199,7 +204,7 @@ def finish(root, first, bundle, tm, selection, limit, execute, record):
             )
             diff = compare(cut, other, decision["ranges"], current(cut)["proof"]["frames"])
             record(root, "review", cut=other.name)
-            review = inspect(other, tm, cut, decision["ranges"])
+            review = inspect(other, tm, cut, decision["ranges"], style_profile)
         except (ValueError, OSError) as e:
             history.append(dict(version=version, action="rollback", reason=str(e)))
             break

@@ -185,7 +185,12 @@ def request_for(folder, state, bundle, tm, op):
                 from .sequence import enrich
 
                 enrich(q, op)
-                if op.get("headlines") and step != "apply":
+                # Fusion exposes the optional shading inputs only on a later
+                # call after the Text+ nodes have been activated.
+                band = bool(op.get("headlines")) and "center_y" in op["headlines"][0]["lines"][
+                    0
+                ].get("backdrop", {})
+                if op.get("headlines") and (step != "apply" or band):
                     from .headline import carrier
 
                     q["headline"] = dict(
@@ -194,11 +199,13 @@ def request_for(folder, state, bundle, tm, op):
                     # Older projects used Background alpha without premultiplication.
                     # Preserve their readback and bind new renders to the Merge control.
                     if any(line.get("backdrop") for line in q["headline"]["lines"]) and (
-                        step == "materialize"
+                        step in ("apply", "materialize")
                         or receipts["materialize"].get("surfaceMode") == "blend"
                     ):
                         q["surfaceMode"] = "blend"
-                    if step not in ("materialize", "rebind"):
+                    if step == "materialize" and band and receipts["apply"].get("theme"):
+                        q["draftTheme"] = receipts["apply"]["theme"]
+                    if step not in ("apply", "materialize", "rebind"):
                         q["themeIdentity"] = receipts["rebind" if restored else "materialize"][
                             "theme"
                         ]
@@ -484,6 +491,16 @@ def advance(folder, send=bridge.call):
             if step in (*BACKUPS, *RENDERS):
                 if step in BACKUPS:
                     verify_drp(output(folder, step), q)
+                    if step == "backup" and "captions" in q:
+                        from .drp_timing import verify_timing
+
+                        timing = verify_timing(output(folder, step), q["spans"])
+                        require(
+                            q.get("reuse")
+                            or int(response.get("syncedInputs", 0)) == timing["compositions"],
+                            "存档与现场合成数量不符",
+                        )
+                        response["drp_timing"] = timing
                 item = fingerprint(output(folder, step))
                 require(item["size"] > 0, "产物为空")
                 artifacts[step] = item

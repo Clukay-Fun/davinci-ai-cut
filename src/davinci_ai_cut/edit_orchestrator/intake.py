@@ -129,8 +129,25 @@ def prepare(folder, config):
     return bundle, tm
 
 
+def reference(config):
+    """Only send the validated numeric and enum projection to the model."""
+    binding = config.get("style_profile")
+    require(binding, "需显式提供已核对的 Style Profile (--style-profile)，不会自动选取旧任务")
+    from davinci_ai_cut.reference_style import load_profile
+
+    path = Path(binding["path"])
+    require(path.resolve() == path and path.is_file(), "Style Profile 路径无效或存在链接")
+    return load_profile(path, identity=binding["identity"])
+
+
 def options(args):
     require(args.allow_model, "须明确允许将文案、转写和少量关键帧交给 Codex CLI")
+    profile = getattr(args, "style_profile", None)
+    require(profile, "缺少已核对的 Style Profile，请指定 --style-profile")
+    path = profile.absolute()
+    require(path.resolve() == path and path.is_file(), "Style Profile 路径无效或存在链接")
+    binding = dict(path=str(path), identity=fingerprint(path))
+    reference({"style_profile": binding})
     require(
         bool(args.inputs) != bool(args.video) and bool(args.video) == bool(args.script),
         "选择已验证的 --inputs 或 --video 和 --script",
@@ -163,7 +180,8 @@ def options(args):
         previous=str(args.from_task.absolute()) if args.from_task else None,
         preferences=args.preferences,
         require_title=getattr(args, "require_title", False),
-        direction_schema="1.1",
+        direction_schema="reference.1",
+        style_profile=binding,
         retries=args.retries,
         allow_model=True,
         **library,

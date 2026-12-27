@@ -4,7 +4,7 @@ local function headline(p,t,export)
     local mp=p:GetMediaPool()
     local origin=t:GetStartFrame()
     local length=q.spans[#q.spans][2]
-    local write=q.step=="materialize"
+    local write=q.step=="materialize" or q.step=="apply"
     if t:GetTrackCount("video")==1 and write then
         check(t:AddTrack("video"),"title_track")
         check(t:SetTrackName("video",2,"Theme"),"title_name")
@@ -35,6 +35,7 @@ local function headline(p,t,export)
     local ids=identity(item)..","..identity(media)
     check(item:GetClipEnabled() and item:GetStart()==origin and item:GetEnd()==origin+length and item:GetLeftOffset()==0 and media:GetClipProperty("File Path")==row.path,"title_range")
     check(not q.themeIdentity or ids==q.themeIdentity,"title_identity")
+    if export and q.draftTheme then check(ids==q.draftTheme,"draft_theme_identity") end
     local fresh=item:GetFusionCompCount()==0
     if fresh and write and not export then
         check(item:ImportFusionComp(q.importDir.."/theme.comp"),"import_theme")
@@ -64,13 +65,14 @@ local function headline(p,t,export)
         check(n.Name==id,"theme_node")
         return n
     end
+    local band=row.lines[1].backdrop and row.lines[1].backdrop.center_y
     local function build()
         local chain=check(comp:FindTool("MediaIn1"),"theme_input")
         for j,line in ipairs(row.lines) do
             local bg=line.backdrop
             if bg then
                 local mask=node("RectangleMask",key.."Box"..j,j*4-1,-3)
-                mask.Center={line.x,line.y}
+                mask.Center={bg.center_y and 0.5 or line.x,bg.center_y or line.y}
                 mask.Width=bg.width
                 mask.Height=bg.height
                 local paper=node("Background",key.."Tint"..j,j*4-1,-1)
@@ -92,6 +94,10 @@ local function headline(p,t,export)
             tx.Size=line.size
             tx.Center={line.x,line.y}
             tx.Red1,tx.Green1,tx.Blue1=rgb(line.ink)
+            if band then
+                tx.Enabled2=1
+                tx.Enabled3=1
+            end
             local m=node("Merge",key.."Mix"..j,j*4,1)
             m.Background=chain.Output
             m.Foreground=tx.Output
@@ -124,7 +130,7 @@ local function headline(p,t,export)
             local red,green,blue=rgb(bg.color)
             for _,at in ipairs({a,b}) do
                 local center=mask:GetInput("Center",at)
-                check(same(center[1],line.x) and same(center[2],line.y) and same(mask:GetInput("Width",at),bg.width) and same(mask:GetInput("Height",at),bg.height),"theme_box_geometry")
+                check(same(center[1],bg.center_y and 0.5 or line.x) and same(center[2],bg.center_y or line.y) and same(mask:GetInput("Width",at),bg.width) and same(mask:GetInput("Height",at),bg.height),"theme_box_geometry")
                 local blend=q.surfaceMode=="blend"
                 check(same(paper:GetInput("TopLeftRed",at),red) and same(paper:GetInput("TopLeftGreen",at),green) and same(paper:GetInput("TopLeftBlue",at),blue) and same(paper:GetInput("TopLeftAlpha",at),blend and 1 or bg.opacity),"theme_bg_color")
                 check(same(merge:GetInput("Blend",at),blend and bg.opacity or 1),"theme_bg_mix")
@@ -136,19 +142,32 @@ local function headline(p,t,export)
         local m=check(comp:FindTool(key.."Mix"..j),"theme_overlay")
         check(source(m.Background)==chain and source(m.Foreground)==tx.Name,"theme_link")
         local red,green,blue=rgb(line.ink)
+        if band and export and q.step=="materialize" then
+            tx:SetInput("Thickness2",0.05)
+            tx:SetInput("Red2",0.012)
+            tx:SetInput("Green2",0.018)
+            tx:SetInput("Blue2",0.03)
+            tx:SetInput("SoftnessX3",1)
+            tx:SetInput("SoftnessY3",1)
+        end
         for _,at in ipairs({a,b}) do
             local center=tx:GetInput("Center",at)
             check(tx:GetInput("StyledText",at)==line.text and tx:GetInput("Font",at)==line.font and tx:GetInput("Style",at)==line.face,"theme_copy")
             check(same(tx:GetInput("Size",at),line.size) and same(center[1],line.x) and same(center[2],line.y),"theme_layout")
             check(same(tx:GetInput("Red1",at),red) and same(tx:GetInput("Green1",at),green) and same(tx:GetInput("Blue1",at),blue) and same(m:GetInput("Blend",at),1),"theme_color")
+            if band and q.step~="apply" then
+                check(same(tx:GetInput("Enabled2",at),1) and same(tx:GetInput("Thickness2",at),0.05) and same(tx:GetInput("Red2",at),0.012) and same(tx:GetInput("Green2",at),0.018) and same(tx:GetInput("Blue2",at),0.03),"theme_outline")
+                check(same(tx:GetInput("Enabled3",at),1) and same(tx:GetInput("SoftnessX3",at),1) and same(tx:GetInput("SoftnessY3",at),1),"theme_shadow")
+            end
         end
         chain=m.Name
     end
     check(source(comp:FindTool("MediaOut1").Input)==chain,"theme_output")
-    if export then
+    if export and q.step=="materialize" then
         check(item:ExportFusionComp(q.exportDir.."/theme.comp",1),"theme_export")
         check(resolve:OpenPage("edit"),"leave_theme")
     else
+        if q.step=="apply" then check(resolve:OpenPage("edit"),"leave_title_draft") end
         out.theme=ids
         out.titleRows=#row.lines
     end

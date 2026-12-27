@@ -87,6 +87,50 @@ def test_no_interpolation_at_shared_onsets(case):
     assert not ops[0]["layers"][0]["reveal"] and warnings[0]["display"] == "static"
 
 
+def test_active_word_tracks_source_groups_and_hands_off_between_rows(case):
+    style = case[-1]
+    style.pop("revision")
+    style.update(tracking="active_word", size=0.127, y=0.3891)
+    with pytest.raises(ValueError, match="跟读强调"):
+        layout(*case)
+    style.update(focus=[])
+    ops, warnings = layout(*case)
+    assert not warnings
+    upper, lower = ops[0]["layers"]
+    assert (upper["text"], lower["text"]) == ("AI，", "30万元！")
+    assert upper["y"] - lower["y"] == pytest.approx(0.04, abs=0.0001)
+    assert (upper["y"] + lower["y"]) / 2 == pytest.approx(style["y"])
+    assert upper["fill"] == lower["fill"] == style["fill"]
+    assert upper["reveal"] == [[30, 1]] and lower["reveal"] == [[35, 1]]
+    assert upper["active_end"] == lower["start"] == 35
+    assert lower["active_end"] == ops[0]["end"] == 60
+
+    # Keep a shared onset together across a break and do not invent a new time.
+    case[1]["cues"][0].update(script="AI很好", display_text="AI很\n好", token_ids=[0, 1, 2])
+    case[2][1].update(text="很")
+    case[2][2].update(text="好", video_relative_time="19/6")
+    upper, lower = layout(*case)[0][0]["layers"]
+    assert upper["reveal"] == [[30, 2 / 3], [35, 1]] and lower["reveal"] == [[35, 1]]
+    assert upper["active_end"] == lower["active_end"] == 60
+
+
+@pytest.mark.parametrize("reason", ["fallback", "disputed", "static"])
+def test_no_tracking_without_reliable_animation(case, reason):
+    case[-1].pop("revision")
+    case[-1].update(tracking="active_word", focus=[])
+    if reason == "fallback":
+        case[2][1]["is_fallback_source"] = True
+    elif reason == "disputed":
+        case[1]["differences"] = [dict(kind="possible_misread", line=1)]
+    else:
+        case[-1].update(animated=[])
+    ops, warnings = layout(*case)
+    assert bool(warnings) == (reason != "static")
+    assert len(ops) == 1 and ops[0]["review"] == (reason == "disputed")
+    for row in ops[0]["layers"]:
+        assert row["start"] == 30 and not row["reveal"] and "active_end" not in row
+
+
 @pytest.mark.parametrize("text", ["AI，不转账！", "AI，300万元！"])
 def test_conflict_static_or_omit(case, text):
     c = case[1]["cues"][0]

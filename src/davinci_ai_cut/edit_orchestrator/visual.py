@@ -1,9 +1,10 @@
-"""Whole-film direction is committed before requesting per-cue choices."""
+"""Bind a checked reference specification before adapting the current script."""
 
 from .baseline import require
 from .model import ask, fields, many, number, string
 from .plan import _check, segments
 
+BAND_HEIGHT = 0.138
 FONT = string("Source Han Sans SC|Source Han Serif SC")
 HEX = string("#[A-Fa-f0-9]{6}")
 FACE = string("Regular|Medium|Bold")
@@ -38,35 +39,107 @@ DESIGN = fields(
 WITH_SURFACE = fields(
     **DESIGN["properties"], surface=fields(color=HEX, opacity=number(0, 0.22), reason=string())
 )
-BRIEF = """仅做全片艺术指导。结合全部有效文案与画面，暂不逐段下指令。\
-每项写简短具体的中文单行决定与依据。
-只使用 Source Han Sans SC 或 Source Han Serif SC，字重 Regular、Medium、Bold，色值 #RRGGBB。
-title 是独立固定主题，默认可空；若明确要求必须启用。使用一至两行原生 Text+，\
-仅在透明背景上排字，不加装饰。
-每行用 1–3 个有完整含义的原文连续词组 fragments（cue 为 cues.id，text 只含原字词、数字，不含标点）。
-允许跨句组合简短主题，确保含义有完整依据，标题不能含有任一句完整字幕，\
-也不要把任一句的连续长片段复制为标题；避免重复结尾原问句，不能把冒充者当真身份。
-separator 为词组间分隔 space、dot、bar、none。每行最长约 10 字，宽度≈字数×size×0.56。
-每行中心 x 从左计，y 从底计，x 两侧至少留 0.09，y 在 0.79 至 0.91，size 0.075 至 0.155。
-两行中心距离至少 0.075，避免头顶。注意浅墙深字或深景浅字。无必要不要加第二行。
-card_finish 为 none、type（透明文字）、panel（必要时承托）。\
-全片标题可以独立存在。若两句事实需同时对照，可预留透明 type 空间，最终仍可不加卡。
-有主题时不得用 panel。选择 type 时建议单行主题 y≈0.88，最低行 y−0.38×size 至少 0.81。
-将每条标题与全片逐句核对，尤其注意跨词拼接后与后段转折句近义重复。
-选择全片的识别线索，不抢说底部结论。title_strategy 解释怎样避开最接近的一句。
-给出字幕字体、字重、颜色与强调色方案。phone 写缩小到手机宽后的具体取舍。"""
+# The model selects source-backed words and applicable elements. Typography,
+# placement and color are compiled from the verified profile, never invented.
+REFERENCE_BRIEF = """只把 style_profile 的已核对参数适配到当期画面与当期原文。
+不自行选择另一套风格。不复用参考片的标题、事实、标识、人物、片尾口号、网页或音乐。
+给出简短中文单行依据。direction 说明参考中可复用的规则，exclusions 记录不可迁移项及原因。
+按 title_rows 提取当期主题；为 0 时 title 必须为空。每行 1–3 个来自当期原文的
+连续词组 fragments，cue 是 cues.id，text 仅含连续原字词或数字，不含标点。
+不引用 review 句，不拆分数字、单位、否定或条件。每行建议 6–13 字，避免照抄整句、
+提前揭示转折或与字幕重复结论。separator 为 none、space、bar 或 dot。
+不要虚构身份、法律结论或夸张说法。title_strategy 解释与最相近一句的分工。
+卡片只选可用的 card_options。没有本期授权图就省略样片插图，不能凭空补金额比较或改用装饰底板。
+说明原生字体替代、设备比例、时长、人物位置或文案差异，不能把估计当作精确复刻。"""
 
-
-SURFACE_BRIEF = (
-    BRIEF.replace(
-        "仅在透明背景上排字，不加装饰。",
-        "根据关键帧决定标题底色与装饰。默认透明；仅在明暗变化损害可读性时使用贴字薄衬。",
-    )
-    + """
-surface 为底色 color、透明度参数 opacity（0 为无底，最多 0.22）及理由 reason。
-无标题时 opacity 必须为 0。若需分隔不同信息，可用 separator 中的 dot 或 bar，装饰必须有阅读功能。
-type 局部文字的 paper 填背景预估色，只用于对比预算。panel 仅用于背景不稳定且有独立价值的图示。"""
+QUOTE = fields(fragments=ROW["properties"]["fragments"], separator=ROW["properties"]["separator"])
+ADAPTATION = fields(
+    **{
+        k: v
+        for k, v in DESIGN["properties"].items()
+        if k not in {"palette", "subtitle", "title", "card_finish"}
+    },
+    title=many(QUOTE, 2),
+    card_finish=string("none|type|panel"),
 )
+REFERENCE_ART = fields(
+    **DESIGN["properties"],
+    profile_sha256=string(r"[a-f0-9]{64}"),
+    surface=fields(
+        color=HEX,
+        opacity=number(0, 0.65),
+        reason=string(),
+        shape=string("none|band|local"),
+        center_y=number(0.79, 0.91),
+    ),
+)
+SEPARATORS = {"space": " ", "dot": " · ", "bar": "｜", "none": ""}
+
+
+def font_for(style):
+    # Verified local families only. Never request an unlicensed reference font.
+    return "Source Han Serif SC" if style in ("serif", "handwritten") else "Source Han Sans SC"
+
+
+def reference_layout(data, tm, required):
+    params = data["style_profile"]["parameters"]
+    title = params["title"]
+    rows = title["rows"] if title["mode"] == "persistent" and supported(tm) else 0
+    require(not required or rows, "样片未核实常驻主题或当前画幅不支持，不能自由补标题")
+    require(0 <= rows <= 2, "原生主题最多支持两行")
+    options = ["none"]
+    card = params["cards"]
+    if card["mode"] != "none" and card["anchor"] == "upper":
+        options.append("type")
+        if not rows:
+            options.append("panel")
+    return dict(title_rows=rows, card_options=options)
+
+
+def compile_art(choice, data):
+    from davinci_ai_cut.subtitle_style.captions import advance_width
+
+    params = data["style_profile"]["parameters"]
+    title, text = params["title"], params["subtitles"]
+    require(len(choice["title"]) == data["title_rows"], "标题行数与样片不符")
+    require(choice["card_finish"] in data["card_options"], "图卡位置或形式不受样片支持")
+    center = min(0.889, max(0.811, title["center_y"]))
+    rows = []
+    for i, line in enumerate(choice["title"]):
+        caption = SEPARATORS[line["separator"]].join(p["text"] for p in line["fragments"])
+        require(caption, "主题缺少当期引用")
+        size = min(0.1, 0.815 / advance_width(caption, 1))
+        require(size >= 0.075, "参考标题过长，请缩短当期原文引用")
+        rows.append(
+            dict(
+                **line,
+                size=round(size, 6),
+                x=0.5,
+                y=round(center + ((len(choice["title"]) - 1) / 2 - i) * 0.042, 6),
+                font=font_for(title["font_style"]),
+                face="Bold",
+                ink=title["ink"],
+            )
+        )
+    shape = title["backdrop"] if rows else "none"
+    ceiling = {"none": 0, "band": 0.65, "local": 0.22}[shape]
+    return choice | dict(
+        profile_sha256=data["profile_sha256"],
+        title=rows,
+        surface=dict(
+            shape=shape,
+            center_y=center,
+            color="#000000",
+            opacity=min(ceiling, title["opacity"]),
+            reason="依据样片标题背景和明度",
+        ),
+        palette=dict(primary=title["ink"], secondary=text["fill"], accent=text["accent"]),
+        subtitle=dict(
+            font=font_for(text["font_style"]),
+            face="Regular" if text["weight"] == "unknown" else text["weight"].title(),
+            fill=text["fill"],
+        ),
+    )
 
 
 def check_boundaries(parts):
@@ -87,7 +160,8 @@ def resolve_rows(art, cues, required=False):
     from davinci_ai_cut.subtitle_style.captions import advance_width
     from davinci_ai_cut.visual_insert.cards import quote
 
-    _check(art, WITH_SURFACE if "surface" in art else DESIGN)
+    reference = "profile_sha256" in art
+    _check(art, REFERENCE_ART if reference else WITH_SURFACE if "surface" in art else DESIGN)
     surface = art.get("surface")
     require(not surface or not surface["opacity"] or art["title"], "无标题时不可加底色")
     require(not required or art["title"], "用户要求全局主题")
@@ -96,7 +170,7 @@ def resolve_rows(art, cues, required=False):
     for v in art["title"]:
         parts = v["fragments"]
         require(parts and all(quote(cues, p) for p in parts), "主题词需逐项引用有效原文")
-        sep = {"space": " ", "dot": " · ", "bar": "｜", "none": ""}[v["separator"]]
+        sep = SEPARATORS[v["separator"]]
         text = sep.join(p["text"] for p in parts)
         raw = "".join(p["text"] for p in parts)
         require(len(raw) >= 2, "标题过短")
@@ -107,7 +181,8 @@ def resolve_rows(art, cues, required=False):
         require(width / 2 + 0.085 <= min(v["x"], 1 - v["x"]), "标题估宽越界，请缩短或居中")
         require(
             all(
-                abs(other["y"] - v["y"]) >= 0.32 * (other["size"] + v["size"]) + 0.008
+                abs(other["y"] - v["y"])
+                >= (0.16 if reference else 0.32) * (other["size"] + v["size"]) + 0.008
                 for other in rows
             ),
             "主题行距不足",
@@ -115,6 +190,24 @@ def resolve_rows(art, cues, required=False):
         rows.append(dict(text=text, **{k: v[k] for k in ("font", "face", "ink", "size", "x", "y")}))
         if surface and surface["opacity"] > 0:
             require(surface["reason"].strip(), "标题底色缺少可读性依据")
+            if surface.get("shape") == "band":
+                require(
+                    abs(v["y"] - surface["center_y"]) + 0.16 * v["size"] <= BAND_HEIGHT / 2,
+                    "文字超出标题带",
+                )
+                if len(rows) == 1:
+                    rows[0]["backdrop"] = dict(
+                        width=1.0,
+                        height=BAND_HEIGHT,
+                        color=surface["color"],
+                        opacity=surface["opacity"],
+                        center_y=surface["center_y"],
+                    )
+                continue
+            require(
+                surface["opacity"] <= 0.22 and surface.get("shape", "local") == "local",
+                "局部标题衬色超出范围",
+            )
             rows[-1]["backdrop"] = dict(
                 color=surface["color"],
                 opacity=surface["opacity"],
@@ -135,11 +228,10 @@ def supported(tm):
     return (tm.source["display_width"], tm.source["display_height"]) == (1080, 1920)
 
 
-def direct_art(root, data, sample, required, tm, protocol="1.0"):
-    require(protocol in ("1.0", "1.1"), "未知视觉协议")
+def direct_art(root, data, sample, required, tm, protocol="reference.1"):
     require(not required or supported(tm), "当前全局标题仅验证竖屏 1080×1920")
-    if not supported(tm):
-        data = data | dict(title_unavailable="当前尺寸不支持全局标题，title 必须为空")
+    require(protocol == "reference.1" and data.get("style_profile"), "需要已核对的 Style Profile")
+    data = data | reference_layout(data, tm, required)
     error = ""
     cues = {
         c["id"]: dict(review=c["review"], layers=[dict(text=c["text"].replace("\n", ""))])
@@ -147,15 +239,15 @@ def direct_art(root, data, sample, required, tm, protocol="1.0"):
     }
     for attempt in range(3):
         try:
-            design = ask(
+            choice = ask(
                 root / f"director-design-{attempt}.json",
                 "ai-director",
-                SURFACE_BRIEF if protocol == "1.1" else BRIEF,
+                REFERENCE_BRIEF,
                 data | dict(require_title=int(required), validation_error=error),
-                WITH_SURFACE if protocol == "1.1" else DESIGN,
+                ADAPTATION,
                 [sample],
             )
-            require(not design["title"] or supported(tm), "当前尺寸不支持全局标题，请留空")
+            design = compile_art(choice, data)
             resolve_rows(design, cues, required)
             return design, attempt
         except (ValueError, KeyError, TypeError) as exc:
@@ -177,6 +269,9 @@ def apply(plan, tm, art):
     if rows:
         require(supported(tm), "当前全局标题仅验证竖屏 1080×1920")
         bottom = min(v["y"] - 0.38 * v["size"] for v in rows)
+        if "center_y" in rows[0].get("backdrop", {}):
+            bg = rows[0]["backdrop"]
+            bottom = min(bottom, bg["center_y"] - bg["height"] / 2)
         require(
             all(not b or b[3] + 0.67 * (b[3] - b[1]) < bottom for b in plan["screen"].values()),
             "主题与头顶留白冲突",

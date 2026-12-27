@@ -1,6 +1,6 @@
 # DaVinci AI Cut V2.0 规划与预研归档
 
-[阶段 A 方案](phase-a/README.md)已随 [PR #8](https://github.com/Clukay-Fun/davinci-ai-cut/pull/8) 合入。当前进入[阶段 B](phase-b/README.md)，以[进度及验收记录](phase-b/acceptance.md)为准。阶段 A 与预研保留当时状态，V1.0 八个模块继续冻结。
+[阶段 A 方案](phase-a/README.md)已随 [PR #8](https://github.com/Clukay-Fun/davinci-ai-cut/pull/8) 合入。当前进入[阶段 B](phase-b/README.md)，以[进度及验收记录](phase-b/acceptance.md)为准。现按[参考样片风格规范](phase-b/reference-style.md)启动新任务。阶段 A 与预研保留当时状态，V1.0 八个模块继续冻结。
 
 ## PR #7 预研归档
 
