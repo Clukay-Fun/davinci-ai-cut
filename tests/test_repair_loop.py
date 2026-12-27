@@ -218,16 +218,21 @@ def test_interrupted_reservation_stops_without_retry(tmp_path):
         reserve(tmp_path, 2)
 
 
+def decoded(pixels, *, displaced=None):
+    timing = tuple((i + int(i == displaced), 1) for i in range(len(pixels)))
+    return repair_compare.Decoded({}, timing, tuple(pixels))
+
+
 def test_exact_decoded_frame_time_and_every_scope():
     rows = [f"0, {i}, original" for i in range(32)]
     child = rows.copy()
     for i in (9, 10, 19, 20):
         child[i] = f"0, {i}, changed"
-    stats = repair_compare.stats(rows, child, [scope(1)])
+    stats = repair_compare.stats(decoded(rows), decoded(child), [scope(1)])
     assert stats["outside_changed"] == [9, 20] and stats["inside_changed"] == [2]
     child[10] = "0, 11, changed"
     with pytest.raises(ValueError, match="时间"):
-        repair_compare.stats(rows, child, [scope(1)])
+        repair_compare.stats(decoded(rows), decoded(child, displaced=10), [scope(1)])
 
 
 @pytest.mark.parametrize("bad", ["rollback", "revert", "core", "unobserved", "version"])
@@ -305,7 +310,13 @@ def test_real_journal_drives_selection_and_restart(tmp_path, monkeypatch, fault)
         lambda *a: dict(intent={"id": 1}, scopes=[scope(1)], changes={}, ranges=[[10, 20]]),
     )
     monkeypatch.setattr(
-        repair_compare, "compare", lambda *a: dict(localized=fault not in {"pixels", "audio"})
+        repair_compare,
+        "compare",
+        lambda *a: dict(
+            localized=fault not in {"pixels", "audio"},
+            audio_equal=fault != "audio",
+            scopes=digest(a[2]),
+        ),
     )
 
     def invoke():
@@ -324,6 +335,11 @@ def test_real_journal_drives_selection_and_restart(tmp_path, monkeypatch, fault)
     report = dict(issues=[], decision="manual_review_required", reason_code=None)
     transaction.gate(root, result, report)
     assert (report["decision"] == "blocked") == (fault != "none")
+    if fault in ("none", "pixels", "audio"):
+        evidence = root / "cut-1-0" / "repair-comparison.json"
+        evidence.write_text("{}")
+        with pytest.raises(ValueError, match="取证"):
+            transaction.gate(root, result, report)
     result["revision_history"] = []
     with pytest.raises(ValueError, match="预算"):
         transaction.gate(root, result, report)
@@ -340,7 +356,7 @@ def test_pcm_difference_is_a_hard_rollback_even_with_identical_sample_counts(tmp
         )
 
     def hashes(path, n):
-        return [f"{i}, {path.parent.name if i == 10 else 'same'}" for i in range(n)]
+        return decoded([f"{i}, {path.parent.name if i == 10 else 'same'}" for i in range(n)])
 
     monkeypatch.setattr(repair_compare, "current", state)
     monkeypatch.setattr(repair_compare, "hashes", hashes)
@@ -449,3 +465,32 @@ def test_uncertain_native_ack_never_repeats_write(tmp_path, monkeypatch, status)
     with pytest.raises(ValueError, match="停止重试|写入状态未知"):
         worker.execute(tmp_path, 1, tmp_path / "cut-0-0", {}, intent, 2)
     assert calls == [cut]
+
+
+def test_orphan_started_slot_never_grants_a_second_write(tmp_path):
+    entry = reserve(tmp_path)
+    store.publish(tmp_path / "round-1-started.json", dict(reservation=digest(entry)))
+    (tmp_path / "round-1.json").unlink()
+    with pytest.raises(ValueError, match="预算记录缺失"):
+        reserve(tmp_path)
+
+
+def test_selection_cannot_launder_bad_comparison_or_change_parent(tmp_path):
+    parent, child = dict(cut="cut-0-0"), dict(cut="cut-1-0")
+    entry = dict(number=1, parent=parent, child=child["cut"], scopes=[scope(1)])
+    path = tmp_path / "cut-1-0" / "repair-comparison.json"
+    path.parent.mkdir()
+    for key in ("audio_equal", "localized"):
+        data = dict(localized=True, audio_equal=True, scopes=digest(entry["scopes"])) | {key: False}
+        store.publish(path, data)
+        result = dict(candidate=child, selected=child, action="accepted", comparison=digest(data))
+        with pytest.raises(ValueError, match="像素或原声"):
+            transaction.check_result(tmp_path, entry, result)
+        result.update(action="rollback")
+        with pytest.raises(ValueError, match="所选工程"):
+            transaction.check_result(tmp_path, entry, result)
+        result.update(selected=parent)
+        transaction.check_result(tmp_path, entry, result)
+        with pytest.raises(ValueError, match="取证"):
+            transaction.check_result(tmp_path, entry | dict(scopes=[scope(2)]), result)
+        path.unlink()

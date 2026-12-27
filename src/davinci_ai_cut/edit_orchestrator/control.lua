@@ -149,6 +149,23 @@ local function render(p,t)
         out.partial="started"
         status=p:GetRenderJobStatus(job).JobStatus
     end
+    if status=="Complete" and q.step=="after" then
+        -- Read back settings only. Do not select a new codec or update the project.
+        local settings={}
+        local all=p:GetSetting() or {}
+        local keys={"colorScienceMode","colorSpaceTimeline","colorSpaceOutput","colorSpaceTimelineGamma",
+                    "colorSpaceOutputGamma","timelineFrameRate","timelinePlaybackFrameRate",
+                    "videoDataLevels","timelineWorkingLuminanceMode","timelineProxyResolution","renderCacheMode"}
+        for _,k in ipairs(keys) do
+            local value=all[k]
+            table.insert(settings,k.."="..(value==nil and "unknown" or tostring(value)))
+        end
+        local format=p:GetCurrentRenderFormatAndCodec() or {}
+        out.videoSettings=table.concat(settings,",")
+        out.renderFormat=tostring(format.format or "unknown")
+        out.renderCodec=tostring(format.codec or "unknown")
+        out.hostVersion=resolve:GetVersionString()
+    end
     out.render=status
     check(status=="Complete" or status=="Ready" or status=="Rendering","render_failed")
 end

@@ -76,6 +76,7 @@ def reserve(root, number, req, parent, decision, *, fallback=False):
     if not path.exists():
         require(
             not (root / "repair-selection.json").exists()
+            and not (root / f"round-{number}-started.json").exists()
             and not (root / f"round-{number}-result.json").exists()
             and not (root / "round-2.json").exists(),
             "修订预算记录缺失",
@@ -147,6 +148,7 @@ def authorize(root, version, previous, child):
     state = current(previous)
     plan = load(previous / "edit-plan.json")
     requested = load(child / "edit-plan.json")
+    req = load(root / "requirements.json")
     require(
         entry["number"] == number
         and entry["child"] == child.name
@@ -154,7 +156,8 @@ def authorize(root, version, previous, child):
         and parent["state"] == digest(state)
         and parent["plan"] == digest(plan) == state["plan"]
         and entry["intent"] == digest(requested["intent"])
-        and entry["requirements"] == digest(load(root / "requirements.json"))
+        and entry["job"] == req["job"]
+        and entry["requirements"] == digest(req)
         and load(root / f"round-{number}-started.json") == dict(reservation=digest(entry))
         and not (root / f"round-{number}-result.json").exists(),
         "修订预算、父版本或实际计划已改变",
@@ -216,7 +219,10 @@ def run(root, first, bundle, tm, limit, execute, record, style_profile):
                 and failed["selected"] == binding,
                 "失败修订版本异常",
             )
-            quality.checkpoint(root / f"round-{n}-started.json", dict(reservation=digest(entry)))
+            require(
+                load(root / f"round-{n}-started.json") == dict(reservation=digest(entry)),
+                "修订执行凭据缺失或不符",
+            )
             history.append(failed)
             break
         try:
@@ -283,6 +289,49 @@ def run(root, first, bundle, tm, limit, execute, record, style_profile):
     return cut, report, history
 
 
+def check_result(root, entry, item):
+    """A failed comparison can only select the physical parent, never the child."""
+    n = entry["number"]
+    rollback = item["action"] == "rollback"
+    dry = item.get("mode") == "dry_only"
+    require(
+        item["action"] in ("accepted", "rollback")
+        and entry["child"] == (f"cut-{n}-0" if not dry else "cut-safe-0")
+        and (
+            item["selected"] == entry["parent"]
+            if rollback
+            else item["selected"]["cut"] == entry["child"]
+        ),
+        "修订结果与所选工程不符",
+    )
+    if dry:
+        require(
+            n == 1 and not rollback and entry["scopes"][0]["action"] == "dry_only",
+            "配乐降级记录不符",
+        )
+        return
+    if "error" in item:
+        require(rollback and "comparison" not in item, "失败事务不能选用候选版")
+        return
+    path = root / entry["child"] / "repair-comparison.json"
+    require(path.resolve() == path.absolute() and path.is_file(), "修订取证路径异常")
+    diff = load(path)
+    require(
+        digest(diff) == item["comparison"]
+        and item["candidate"]["cut"] == entry["child"]
+        and (diff.get("scopes") == digest(entry["scopes"]) or ("scopes" not in diff and rollback)),
+        "修订取证与作用域或选择结果不符",
+    )
+    # Legacy comparisons without the scope digest may only document a rollback.
+    if not rollback:
+        require(
+            item["selected"] == item["candidate"]
+            and diff["localized"] is True
+            and diff["audio_equal"] is True,
+            "修订像素或原声未通过，不能选用候选版",
+        )
+
+
 def gate(root, result, report):
     """Reconcile every spent slot and the selected physical version at release."""
     history = result["revision_history"]
@@ -290,14 +339,16 @@ def gate(root, result, report):
         len(history) <= LIMIT and len(list(root.glob("round-*.json"))) == 3 * len(history),
         "修订预算或事务记录异常",
     )
-    binding, _, _ = freeze(root / result["cut"], load(root / "requirements.json"))
+    req = load(root / "requirements.json")
+    binding, _, _ = freeze(root / result["cut"], req)
     selection = load(root / "repair-selection.json")
     require(selection == dict(selected=binding, history=digest(history)), "最终版本与事务不符")
     previous = None
     for n, item in enumerate(history, 1):
         entry = load(root / f"round-{n}.json")
         require(
-            entry["requirements"] == digest(load(root / "requirements.json"))
+            entry["job"] == req["job"]
+            and entry["requirements"] == digest(req)
             and entry["remaining"] == LIMIT - n
             and entry["protocol"] == VERSION
             and item == load(root / f"round-{n}-result.json")
@@ -309,6 +360,7 @@ def gate(root, result, report):
             and (item["action"] == "accepted" or n == len(history)),
             "修订预算或结果冲突",
         )
+        check_result(root, entry, item)
         previous = item
     require(not previous or previous["selected"] == binding, "不能发布非选中版本")
     if history and history[-1]["action"] == "rollback":
