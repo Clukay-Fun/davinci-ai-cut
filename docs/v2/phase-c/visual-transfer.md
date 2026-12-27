@@ -1,6 +1,6 @@
 # 阶段 C 子阶段 C · 当期视觉迁移
 
-本次仅处理 P1-03。基线为 [PR #23 第二轮复审](https://github.com/Clukay-Fun/davinci-ai-cut/pull/23#pullrequestreview-6521201225) 对应的 `f670f54`。沿用 [A 的质量门禁](quality-gate.md) 和 [B 的保留口播与独立标题协议](caption-title.md)。正式产品验收仍为 **0/12**。不实现 D 的自动补建或修订事务。
+本次仅处理 P1-03。基线为 [PR #23 第二轮复审](https://github.com/Clukay-Fun/davinci-ai-cut/pull/23#pullrequestreview-6521201225) 对应的 `f670f54`。沿用 [A 的质量门禁](quality-gate.md) 和 [B 的保留口播与独立标题协议](caption-title.md)。正式产品验收仍为 **0/12**。本页记录 #24 的独立测量与渲染。后续 [D 的补建与回退](repair-loop.md)使用字幕隔离工程，未复验本页全效果。未解决项见[收口清单](overview.md)。
 
 ## 执行顺序与证据
 

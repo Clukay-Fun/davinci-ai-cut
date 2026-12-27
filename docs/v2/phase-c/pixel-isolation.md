@@ -2,6 +2,8 @@
 
 对应 [PR #25 限定审查](https://github.com/Clukay-Fun/davinci-ai-cut/pull/25#pullrequestreview-6521578425)。承接[第一轮实机记录](repair-loop.md)。下列数字来自开发机，正式产品 0/12。严格隔离仍阻断，不能合并。
 
+本页 A、B、C 表示 D 内的三组渲染实验。开发子阶段与各项验收条件见[收口清单](overview.md)。未修订时也能观察到差异，无法据此扣除修订组的任何一帧。预测链实验只证明两段边界存在传播机制，尚不能确定全部差异的来源。
+
 ## 取样和对照
 
 冻结样本只读复用相同主流、转录、剪口、应有清单和故障选择。新任务独立工程，按原计划重新编译。比较同计划时仅排除任务 ID 及其 requirements 绑定值，分别保留原始和归一化 SHA-256。分别核对 Resolve 工程、时间线和渲染作业 ID、计划、实际工程备份、输入及输出指纹。A 的双作业共用一个工程和同一计划，第二次只换输出名和请求身份，两次之间没有保存、重开或改动效果。首次准备 A 时应用重启，未完成的工程隔离保留，正式计数只用新建后完整跑完两次的工程。
@@ -39,6 +41,7 @@ A 差异分布在第 3 至 7 段，B 只出现在第 7 段，原无修订对照�
 
 **新事务结果。** 父版审片为 revise，子版为 keep。已证实的字幕页从 17 页增至 18 页，补建对象已在回执中。重排页仍缺稳定画面证据。首轮预留、启动标记、补丁、比较文件和实际选择的摘要链一致。比较为 `audio_equal=true`、`localized=false`，消费一轮，未发起第二轮。回选的是原父工程及其原始交付文件，子工程和失败现场保留。最终 `quality.json` 再次包含 `MISSING_AUDIO_CAPTIONS`、`REPAIR_ROLLBACK` 等阻断项，状态 stopped，未生成 `delivery.json`。
 
+**本机复核索引。** `pixel-01` 内 `A-strict.json`、`B-strict.json`、`C-strict.json` 对应本轮三组，`B0-strict.json` 和 `C0-strict.json` 对应原对照。用 `*-series.json` 核对帧时序及像素摘要，用 `*-heat.json`、`*-zones.json` 定位差异分布，用 `*-wiring.json` 和 `native-proof.json` 核对合成与工程记录。新 C 的父子版本在同一任务 `b` 的 `cut-0-0` 与 `cut-1-0` 下，子版的比较须与该任务的 `round-1-result.json` 和最终选择一致。交叉配对不作为事务证据。
 
 ## 复验方法及归因边界
 

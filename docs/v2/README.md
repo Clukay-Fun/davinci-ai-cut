@@ -2,6 +2,8 @@
 
 [阶段 A 原方案](phase-a/README.md)已随 [PR #8](https://github.com/Clukay-Fun/davinci-ai-cut/pull/8) 合入。2026-12-27 经 Tu 批准，第 02 项改为[参考样片风格迁移](phase-a/acceptance.md#02-参考样片风格迁移)。[阶段 B](phase-b/README.md)已冻结[首个复刻基准](phase-b/reference-calibration.md)，[本片人工 4/4，正式产品 0/12](phase-b/acceptance.md)。新片取证要求见[集成清单](phase-b/integration.md)。原始规划和技术预研保留历史结论，V1.0 八个模块继续冻结。
 
+[阶段 C 收口与验收清单](phase-c/overview.md)汇总 #22–#25 的实现、实机证据及待验条件。修订版未通过范围外像素隔离，回退后任务停止，正式产品仍为 **0/12**。
+
 ## PR #7 预研归档
 
 以下保留[已合并的预研记录](https://github.com/Clukay-Fun/davinci-ai-cut/pull/7)。B 版样片已通过 5 项人工检查，另 2 项待复听，0 项确认失败。原规划与试验建议反映当时的判断，首版范围及技术选择见阶段 A 方案。
