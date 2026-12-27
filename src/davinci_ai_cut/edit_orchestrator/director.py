@@ -67,6 +67,7 @@ BRIEF = """把 style_profile 和已确定的 visual_design 落实到当期时间
 style 只填写适配理由 reason 与 focus。字体、字号、配色、位置、轮廓和逐字规则由本机按样片确定。
 仅 semantic 或 last_word 模式可有 focus，每句一个完整原词且不跨行，zoom=1。
 active_word 由本机按真实时间自动追踪，focus 必须为空。争议句一律静态无强调。
+若 style_profile 存在 registered，moves、grades 和 portrait 必须为空，本机按同源配准值写入。
 grades 仅给有测量依据的段落，斜率、偏移、幂按 RGB 顺序。没有可靠差异不调色。
 framing.movement 不是 dynamic 时 moves 为空。first、last 为同一保留段内含首尾的字幕编号。
 构图动作之间不重叠，ramp 为单边帧数。无可靠证据时 portrait、motion 必须为空。
@@ -112,7 +113,17 @@ def reference_style(answers, spec, art, cues):
         shadow=int(text["shadow"]),
         animated=list(eligible) if progressive else [],
     )
+    if printing := spec.get("typography"):
+        settings = printing["subtitle"]
+        style.update(
+            size=settings["size"],
+            spacing=settings["spacing"],
+            stroke=settings["stroke"],
+            shadow=settings["shadow"],
+        )
     if emphasis == "active_word" and progressive:
+        if spec.get("cue_fit"):
+            style["cue_fit"] = spec["cue_fit"]
         style["tracking"] = "active_word"
     return style
 
@@ -211,6 +222,12 @@ def translate(answer, bundle, tm, config, art, data):
     grades = [g for g in answer["grades"] if any(g[k] != v for k, v in NEUTRAL.items())]
     intent["grades"] = grades
     ops = design(bundle, tm, "check", "check", answer["style"])["operations"]
+    degraded = []
+    if profile.get("registered"):
+        from davinci_ai_cut.reference_style.calibration import bind
+
+        intent["portrait"] = list(intent["portrait"])
+        degraded.extend(bind(intent, profile, tm, ops))
     check_lower_margin(ops, tm)
     cues = {c["cue"]: c for c in ops}
     for highlight in intent["style"]["focus"]:
@@ -218,7 +235,6 @@ def translate(answer, bundle, tm, config, art, data):
             quote(cues, dict(cue=highlight["cue"], text=highlight["word"])),
             "强调词分割金额、否定或引用了待核句",
         )
-    degraded = []
     if answer["music"]:
         layer = dict(
             mode="licensed",

@@ -19,11 +19,11 @@
   "properties": {
     "font": {
       "type": "string",
-      "pattern": "^Source Han (Sans|Serif) SC$"
+      "pattern": "^(Source Han Sans|Source Han Serif|PingFang|Kaiti) SC$"
     },
     "face": {
       "type": "string",
-      "pattern": "^(Regular|Bold|Medium)$"
+      "pattern": "^(Regular|Bold|Medium|Semibold)$"
     },
     "size": {
       "type": "number",
@@ -36,6 +36,48 @@
       "maximum": 0.46
     },
     "tracking": {"type": "string", "const": "active_word"},
+    "spacing": {"type": "number", "minimum": 0.9, "maximum": 1.12},
+    "cue_fit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "max_width", "line_step", "wrap_em", "samples"],
+      "properties": {
+        "version": {"type": "string", "const": "1.0"},
+        "write_on": {"type": "string", "const": "interior"},
+        "max_width": {"type": "number", "minimum": 0.05, "maximum": 1},
+        "line_step": {"type": "number", "minimum": 0, "maximum": 0.08},
+        "wrap_em": {"type": "number", "minimum": 0, "maximum": 128},
+        "samples": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 500,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["cue", "signature", "length", "line_break", "groups"],
+            "properties": {
+              "cue": {"type": "integer", "minimum": 1, "maximum": 9999},
+              "signature": {"type": "string", "pattern": "[0-9a-f]{64}"},
+              "length": {"type": "integer", "minimum": 1, "maximum": 128},
+              "line_break": {"type": "integer", "minimum": 0, "maximum": 127},
+              "groups": {
+                "type": "array",
+                "maxItems": 128,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["end", "progress"],
+                  "properties": {
+                    "end": {"type": "integer", "minimum": 1, "maximum": 128},
+                    "progress": {"type": "integer", "minimum": 0, "maximum": 9999}
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "fill": {
       "type": "string",
       "pattern": "^#[0-9A-Fa-f]{6}$"

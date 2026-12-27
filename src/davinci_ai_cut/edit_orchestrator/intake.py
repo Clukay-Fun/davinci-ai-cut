@@ -137,7 +137,7 @@ def reference(config):
 
     path = Path(binding["path"])
     require(path.resolve() == path and path.is_file(), "Style Profile 路径无效或存在链接")
-    return load_profile(path, identity=binding["identity"])
+    return load_profile(path, identity=binding["identity"], inputs=config.get("snapshot"))
 
 
 def options(args):

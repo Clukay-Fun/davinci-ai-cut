@@ -6,6 +6,7 @@ import zipfile
 import zlib
 from fractions import Fraction
 from pathlib import Path
+from struct import pack
 
 import pytest
 
@@ -68,6 +69,32 @@ def test_ambiguous_or_static_images_never_certify_alignment(audit):
     assert audit.summarize([duplicate] * 10)["status"] == "insufficient"
     assert audit.summarize([dict(offset=1)])["status"] == "suspect"
     assert audit.measure(a, audit.match_window([a, b], 0, 1, 0, 1)) == dict(reason="short")
+
+
+def test_neutral_reference_control_preserves_10bit_highlights():
+    from davinci_ai_cut.reference_style.calibration import NEUTRAL, balance_filter
+
+    # Three planar RGB channels, four distinct samples each, all above 8-bit white.
+    frame = pack("<4H", 320, 512, 768, 960) * 3
+    cmd = [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-f",
+        "rawvideo",
+        "-s",
+        "2x2",
+        "-pix_fmt",
+        "gbrp10le",
+        "-i",
+        "pipe:0",
+        "-vf",
+        balance_filter(NEUTRAL) + "format=gbrp10le",
+        "-f",
+        "rawvideo",
+        "pipe:1",
+    ]
+    assert subprocess.run(cmd, input=frame, capture_output=True, check=True).stdout == frame
 
 
 def test_decode_uses_display_pts_and_selected_stream(tmp_path, audit):
@@ -207,3 +234,40 @@ def test_drp_rejects_ambiguous_and_unbounded_blocks(tmp_path):
     broken.write_bytes(b"not an archive")
     with pytest.raises(ValueError, match="损坏"):
         drp.verify_timing(broken, SPANS)
+
+
+def test_paired_implicit_zero_only_for_verified_origin():
+    """The first frame now has a framing comp too. Only both zero starts are elided."""
+
+    def packed(data, order):
+        return len(data).to_bytes(4, order) + zlib.compress(data)
+
+    def encoded(extra=b"", media=0, origin=0):
+        tools = (
+            b"MediaIn1 = MediaIn { CustomData = { "
+            + f"MEDIA_START_FRAME = {media}, MEDIA_NUM_FRAMES = 6, ".encode()
+            + b"MEDIA_MARK_IN = 0, MEDIA_MARK_OUT = 0, }, Inputs = { "
+            + extra
+            + b"GlobalOut = Input { Value = 5, }, ClipTimeEnd = Input { Value = 5, }, "
+            + b"}, ViewInfo = {} }"
+        )
+        data = (
+            drp.SINGLE_COMP
+            + b"Composition { RenderRange = { 0, 0 }, "
+            + f"GlobalRange = {{ {origin}, 5 }}, Compressed = true, }}".encode()
+            + b"\0"
+            + packed(tools, "little")
+        )
+        return packed(data, "big").hex().encode()
+
+    timing = drp._media_in(encoded(), source_in=0)
+    assert timing["implicit_zero"] and timing["GlobalIn"] == timing["ClipTimeStart"] == 0
+    for raw, src in (
+        (encoded(), 1),
+        (encoded(media=-1), 0),
+        (encoded(origin=-1), 0),
+        (encoded(b"GlobalIn = Input { Value = 0, }, "), 0),
+        (encoded(b"ClipTimeStart = Input { SourceOp = 'Spline', }, "), 0),
+    ):
+        with pytest.raises(ValueError):
+            drp._media_in(raw, source_in=src)

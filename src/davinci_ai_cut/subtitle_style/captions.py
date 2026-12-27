@@ -8,7 +8,7 @@ from unicodedata import east_asian_width, normalize
 
 from davinci_ai_cut.common.srt import parse_srt
 from davinci_ai_cut.common.time_math import format_fraction, nearest_frame
-from davinci_ai_cut.edit_orchestrator.baseline import canonical, load, require
+from davinci_ai_cut.edit_orchestrator.baseline import canonical, digest, load, require
 from davinci_ai_cut.edit_orchestrator.plan import _check, segments
 
 STYLE = load(Path(__file__).with_name("style.schema.json"))
@@ -94,6 +94,46 @@ def _review_line(cues, text, differences, gap):
     }
 
 
+def _adapt(cue, fit, sample, marks, first, stop):
+    """Transfer visual keys only, strictly inside this utterance's admitted frame range."""
+    raw = cue["display_text"].replace("\n", "")
+    if not sample or digest(raw) != sample["signature"]:
+        # Different text: only reuse the estimated line capacity. Keep V1's
+        # semantic breaks for longer lines and all current token timings.
+        if text_width(raw) <= fit["wrap_em"]:
+            cue = cue | dict(display_text=raw)
+        return cue, marks
+    require(len(raw) == sample["length"], "参考句字数错误")
+    at = sample["line_break"]
+    if at:
+        require(
+            not (
+                re.search(r"\d[十百千万亿]*$", raw[:at])
+                and re.match(r"[\d十百千万亿元%％]", raw[at:])
+            ),
+            "参考断行切分数值",
+        )
+    cue = cue | dict(display_text=raw[:at] + "\n" + raw[at:] if at else raw)
+    if not marks or not sample["groups"]:
+        return cue, marks
+    # The source timestamps above establish eligibility, not a new transcription.
+    # Like the sample, the active phrase can precede individual spoken syllables.
+    result = []
+    for group in sample["groups"]:
+        key = first + ((stop - first) * group["progress"] + 5000) // 10000
+        result.extend([min(stop - 2, key)] * (group["end"] - len(result)))
+    return cue, result
+
+
+def _write_on(count, length, fit):
+    # Text+ can expose glyph k+1 after serializing a fractional k/n (e.g. 2/7).
+    # Stay just inside glyph k for both the white End and the shared accent
+    # boundary. Preserve exact endpoints, timestamps and pre-calibration plans.
+    if fit and fit.get("write_on") == "interior" and 0 < count < length:
+        return (count - 0.05) / length
+    return count / length
+
+
 def _rows(cue, style, focus, times, first, stop, aspect):
     rows = cue["display_text"].split("\n")
     require("".join(rows) == cue["script"].replace("\n", "") and all(rows), "字幕正文不一致")
@@ -103,7 +143,10 @@ def _rows(cue, style, focus, times, first, stop, aspect):
     scale = focus.get("zoom", 1)
     # Width is only an estimate. The decoded result needs a separate margin check.
     widths = [text_width(r) + text_width(word) * (scale - 1) * (word in r) for r in rows]
-    size = min(style["size"], 0.78 / (0.56 * max(widths)))
+    fit = style.get("cue_fit")
+    spacing = style.get("spacing", 1) if fit else 1
+    max_width = min(0.83, max(0.78, fit["max_width"])) if fit else 0.78
+    size = min(style["size"], max_width / (0.56 * max(widths) * spacing))
     if len(rows) > 2 or size < 0.038 or any(ord(c) < 32 for r in rows for c in r):
         return []
     tracking = style.get("tracking") == "active_word"
@@ -111,19 +154,22 @@ def _rows(cue, style, focus, times, first, stop, aspect):
     result = []
     offset = 0
     for row_num, (row, width) in enumerate(zip(rows, widths, strict=True)):
-        x = 0.5 - width * size * 0.56 / 2
-        y = style["y"] + (len(rows) - 1 - 2 * row_num) * size * aspect * leading * scale
+        x = 0.5 - width * size * 0.56 * spacing / 2
+        gap = size * aspect * leading * scale
+        if fit and fit["line_step"]:
+            gap = max(0.26 * size * aspect, fit["line_step"] / 2)
+        y = style["y"] + (len(rows) - 1 - 2 * row_num) * gap
         pieces = row.partition(word) if word and word in row else (row, "", "")
         for i, piece in enumerate(pieces):
             if not piece:
                 continue
             highlight = i == 1
-            w = advance_width(piece, size) * (scale if highlight else 1)
+            w = advance_width(piece, size) * spacing * (scale if highlight else 1)
             onsets = times[offset : offset + len(piece)]
             keys = {}
             for j, t in enumerate(onsets):
                 keys[t] = j + 1
-            points = [[frame, count / len(piece)] for frame, count in keys.items()]
+            points = [[frame, _write_on(count, len(piece), fit)] for frame, count in keys.items()]
             start = points[0][0] if points else first
             result.append(
                 dict(
@@ -149,6 +195,16 @@ def _rows(cue, style, focus, times, first, stop, aspect):
 
 def layout(tm, report, tokens, lines, style):
     _check(style, STYLE, "style")
+    if style["font"] == "PingFang SC":
+        require(style["face"] != "Bold", "苹方字重不可用")
+    else:
+        require(style["face"] != "Semibold", "字重与字族不匹配")
+    fit = style.get("cue_fit")
+    if fit:
+        from davinci_ai_cut.reference_style.cue_fit import validate_fit
+
+        require(style.get("tracking") == "active_word", "参考跟读模式缺失")
+        samples = validate_fit(fit)
     require(len(set(style["animated"])) == len(style["animated"]), "逐字指令重复")
     focus = {f["cue"]: f for f in style["focus"]}
     require(len(focus) == len(style["focus"]), "强调指令重复")
@@ -194,6 +250,8 @@ def layout(tm, report, tokens, lines, style):
                     warnings.append(dict(line=line, display="static", reason="onset_evidence"))
                     marks = []
             accent = {} if disputed else focus.get(index, {})
+            if fit and not disputed:
+                c, marks = _adapt(c, fit, samples.get(index), marks, first, stop)
             layers = _rows(c, style, accent, marks, first, stop, aspect)
             if not layers:
                 warnings.append(dict(line=line, display="omitted", reason="layout_needs_review"))

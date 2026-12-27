@@ -13,10 +13,11 @@ W, H = 144, 256
 
 
 @contextmanager
-def _diff(a, b):
+def _diff(a, b, *, transform=""):
     filters = (
         ";".join(
-            f"[{i}:v]scale={W}:{H}:flags=area,format=gbrp,setpts=PTS-STARTPTS[p{i}]"
+            f"[{i}:v]{transform if i == 0 else ''}"
+            f"scale={W}:{H}:flags=area,format=gbrp,setpts=PTS-STARTPTS[p{i}]"
             for i in range(2)
         )
         + ";[p0][p1]blend=all_mode=difference:shortest=1"
@@ -174,7 +175,17 @@ def compare(a, b, plan, frames, *, revision=False):
     title_hits = [0] * len(titles)
     control = 0
     maximum = 0
-    with _diff(a, b) as pipe:
+    # A registered crop moves every background edge, including the frames
+    # without captions. Transform the diagnostic control before differencing.
+    transform = ""
+    if not revision and plan.get("crop"):
+        from davinci_ai_cut.reference_style.calibration import balance_filter, framing_filter
+
+        transform = framing_filter(plan["crop"])
+        grades = plan.get("colors", [])
+        if grades and all(v["params"] == grades[0]["params"] for v in grades):
+            transform += balance_filter(grades[0]["params"])
+    with _diff(a, b, transform=transform) if transform else _diff(a, b) as pipe:
         for f in range(frames):
             frame = _read(pipe)
             for n, box in enumerate(titles):

@@ -34,7 +34,7 @@ def _one(pattern, data):
     return match
 
 
-def _media_in(encoded):
+def _media_in(encoded, *, source_in=None):
     comp = _inflate(bytes.fromhex(encoded.decode("ascii")), "big")
     require(comp.startswith(SINGLE_COMP), "不支持多合成或未知 Fusion 版本")
     header, marker, payload = comp.partition(b"Compressed = true, }\x00")
@@ -44,7 +44,21 @@ def _media_in(encoded):
     body, marker, _ = tools.partition(b"MediaIn1 = MediaIn {")[2].partition(b"ViewInfo =")
     require(marker and body.count(b"Inputs = {") == 1, "MediaIn1 不完整")
     values = {}
+    # Resolve omits both zero-valued inputs on a composed head clip.
+    # Accept only this pair, with independent zero origins in the track,
+    # media properties and comp header. A single missing field is ambiguous.
+    implicit_zero = (
+        source_in == 0
+        and b"GlobalIn" not in body
+        and b"ClipTimeStart" not in body
+        and re.search(rb"\bMEDIA_START_FRAME = 0,", body)
+        and re.search(rb"\bGlobalRange = \{ 0, ", header)
+    )
+    if implicit_zero:
+        values.update(GlobalIn=0, ClipTimeStart=0, implicit_zero=True)
     for key in (b"GlobalIn", b"GlobalOut", b"ClipTimeStart", b"ClipTimeEnd"):
+        if key.decode() in values:
+            continue
         # A linked or animated input can differ from its serialized fallback.
         require(body.count(key + b" =") == 1, "MediaIn1 时间字段不唯一")
         values[key.decode()] = int(
@@ -88,7 +102,7 @@ def _v1(sequence):
             require(_single(comp, "ActiveCompositionIdx").text == "0", "非首项合成")
             encoded = _single(comp, "CompositionBA").text
             require(encoded, "空合成")
-            timing["MediaIn1"] = _media_in(encoded.encode("ascii"))
+            timing["MediaIn1"] = _media_in(encoded.encode("ascii"), source_in=timing["In"])
         require(
             len(clip.findall(".//CompositionBA")) == int("MediaIn1" in timing),
             "合成结构不受支持",

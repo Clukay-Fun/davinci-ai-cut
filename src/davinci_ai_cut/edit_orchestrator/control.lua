@@ -178,6 +178,36 @@ local function syncMediaRanges(t)
     end
     out.syncedInputs=#entries
 end
+-- Shared Text+ finishing. Optional channels are available on the second
+-- call, after the host has evaluated the newly enabled shading elements.
+local fontFamilies
+local function finishText(tx,s,write,at,accent)
+    fontFamilies=fontFamilies or resolve:Fusion().FontManager:GetFontList()
+    local families=fontFamilies
+    check(families[s.font] and families[s.font][s.face],"font_unavailable")
+    if write then tx:SetInput("CharacterSpacing",s.spacing) end
+    check(same(tx:GetInput("CharacterSpacing",at),s.spacing),"tracking")
+    if accent then return end
+    local fields={Thickness2=s.stroke,Red2=0,Green2=0,Blue2=0,Opacity2=s.opacity,SoftnessX3=s.shadow,SoftnessY3=s.shadow,Opacity3=s.shadow_alpha,Red3=0,Green3=0,Blue3=0}
+    if s.weight_edge then
+        fields.Thickness2=s.weight_edge
+        fields.Red2,fields.Green2,fields.Blue2=tx:GetInput("Red1",at),tx:GetInput("Green1",at),tx:GetInput("Blue1",at)
+        fields.ElementShape4=1
+        fields.Level4=3
+        fields.Thickness4=s.stroke
+        fields.Red4,fields.Green4,fields.Blue4=0,0,0
+        fields.Opacity4=s.opacity
+        check(same(tx:GetInput("Enabled4",at),1),"heading_edge")
+    end
+    for key,value in pairs(fields) do
+        if write then tx:SetInput(key,value) end
+        check(same(tx:GetInput(key,at),value),"text_"..key)
+    end
+    if write then tx:SetInput("Offset3",{s.dx,s.dy}) end
+    local shift=tx:GetInput("Offset3",at)
+    check(shift and same(shift[1],s.dx) and same(shift[2],s.dy),"shadow_offset")
+    check(same(tx:GetInput("Enabled2",at),1) and same(tx:GetInput("Enabled3",at),1),"text_shading")
+end
 --@moves
 --@portraits
 --@motion

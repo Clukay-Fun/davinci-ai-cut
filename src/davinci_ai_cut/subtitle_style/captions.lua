@@ -19,6 +19,7 @@ local function captions(timeline)
     local create=q.step=="apply"
     local change=q.step=="bypass"
     local prefix="Caption"..q.run:sub(1,8)
+    out.registered=0
     out.motion=0
     out.cards=0
     out.portraits=0
@@ -75,6 +76,28 @@ local function captions(timeline)
         local function name(r,j)
             return prefix.."C"..r.cue.."L"..j
         end
+        local function frameLayer(chain,node)
+            if not q.crop then return chain end
+            local id="Framing"..q.run:sub(1,8)
+            local c=q.crop
+            local x,y=0.5+c.x,0.5+c.y
+            if node then
+                local n=node("Transform",id,1)
+                n.Input=chain.Output
+                n.Size=c.scale
+                n.Center={x,y}
+                return n
+            end
+            local n=check(comp:FindTool(id),"missing_fit")
+            check(n.Input:GetConnectedOutput():GetTool().Name==chain,"fit_input")
+            for _,at in ipairs({info.COMPN_RenderStart,info.COMPN_RenderEnd}) do
+                local center=n:GetInput("Center",at)
+                local pivot=n:GetInput("Pivot",at)
+                check(same(pivot[1],0.5) and same(pivot[2],0.5) and same(center[1],x) and same(center[2],y) and same(n:GetInput("Size",at),c.scale),"fit_layout")
+            end
+            out.registered=out.registered+1
+            return id
+        end
         local function draw()
             local input=check(comp:FindTool("MediaIn1"),"missing_input")
             local output=check(comp:FindTool("MediaOut1"),"missing_output")
@@ -115,6 +138,8 @@ local function captions(timeline)
                 else n.Size=v.size end
                 return n
             end
+            chain=frameLayer(chain,node)
+            if q.crop then col=col+2 end
             for _,m in ipairs(moves) do
                 chain=moveLayer(m,node,comp,chain,offset,spline)
                 col=col+2
@@ -192,7 +217,7 @@ local function captions(timeline)
             check(loaded,"activate_comp")
             comp=item:GetFusionCompByIndex(1)
         end
-        local chain="MediaIn1"
+        local chain=frameLayer("MediaIn1",nil)
         for _,m in ipairs(moves) do
             chain=moveLayer(m,nil,comp,chain,offset)
         end
@@ -221,7 +246,7 @@ local function captions(timeline)
                 local n=check(comp:FindTool(id.."Text"),"missing_text")
                 gate(id,n.Name,v.start,row["end"])
                 local at=v.start+offset
-                if q.exportDir then
+                if q.exportDir and not q.printing then
                     n:SetInput("Thickness2",style.stroke)
                     n:SetInput("Red2",0.012)
                     n:SetInput("Green2",0.018)
@@ -231,7 +256,9 @@ local function captions(timeline)
                         n:SetInput("SoftnessY3",style.shadow)
                     end
                 end
-                if q.step~="apply" then
+                if q.printing and q.step~="apply" then
+                    finishText(n,q.printing.subtitle,q.exportDir,at,false)
+                elseif q.step~="apply" then
                     check(same(n:GetInput("Thickness2",at),style.stroke) and same(n:GetInput("Red2",at),0.012) and same(n:GetInput("Green2",at),0.018) and same(n:GetInput("Blue2",at),0.03),"stroke")
                     if style.shadow>0 then check(same(n:GetInput("SoftnessX3",at),style.shadow) and same(n:GetInput("SoftnessY3",at),style.shadow),"shadow") end
                 end
@@ -249,6 +276,7 @@ local function captions(timeline)
                 check(verifyColor(n,at,expected),"fill")
                 if v.active_end then
                     local active=check(comp:FindTool(id.."ActiveText"),"missing_active_word")
+                    if q.printing and q.step~="apply" then finishText(active,q.printing.subtitle,q.exportDir,at,true) end
                     gate(id.."Active",active.Name,v.start,v.active_end)
                     local function verifyWord(f,left,right)
                         local t=f+offset
@@ -294,7 +322,7 @@ local function captions(timeline)
         end
         local animated=false
         for _,m in ipairs(q.motion or {}) do if m.segment==i-1 then animated=true end end
-        if animated or #rows>0 or #moves>0 or #portraits>0 then
+        if q.crop or animated or #rows>0 or #moves>0 or #portraits>0 then
             segment(i,rows,moves,portraits)
         elseif clips[i]:GetFusionCompCount()~=0 then
             check(q.headline and q.step=="materialize" and q.exportDir and not q.importDir and identity(timeline)==q.draft and passthrough(clips[i]),"foreign_layer")

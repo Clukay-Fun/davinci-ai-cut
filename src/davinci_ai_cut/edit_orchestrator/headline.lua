@@ -94,9 +94,14 @@ local function headline(p,t,export)
             tx.Size=line.size
             tx.Center={line.x,line.y}
             tx.Red1,tx.Green1,tx.Blue1=rgb(line.ink)
-            if band then
+            if band or q.printing then
                 tx.Enabled2=1
                 tx.Enabled3=1
+                if q.printing and q.printing.title.weight_edge then
+                    tx.Enabled4=1
+                    tx.ElementShape4=1
+                    tx.Level4=3
+                end
             end
             local m=node("Merge",key.."Mix"..j,j*4,1)
             m.Background=chain.Output
@@ -142,7 +147,7 @@ local function headline(p,t,export)
         local m=check(comp:FindTool(key.."Mix"..j),"theme_overlay")
         check(source(m.Background)==chain and source(m.Foreground)==tx.Name,"theme_link")
         local red,green,blue=rgb(line.ink)
-        if band and export and q.step=="materialize" then
+        if band and export and q.step=="materialize" and not q.printing then
             tx:SetInput("Thickness2",0.05)
             tx:SetInput("Red2",0.012)
             tx:SetInput("Green2",0.018)
@@ -155,7 +160,9 @@ local function headline(p,t,export)
             check(tx:GetInput("StyledText",at)==line.text and tx:GetInput("Font",at)==line.font and tx:GetInput("Style",at)==line.face,"theme_copy")
             check(same(tx:GetInput("Size",at),line.size) and same(center[1],line.x) and same(center[2],line.y),"theme_layout")
             check(same(tx:GetInput("Red1",at),red) and same(tx:GetInput("Green1",at),green) and same(tx:GetInput("Blue1",at),blue) and same(m:GetInput("Blend",at),1),"theme_color")
-            if band and q.step~="apply" then
+            if q.printing and q.step~="apply" then
+                finishText(tx,q.printing.title,export and q.step=="materialize",at,false)
+            elseif band and q.step~="apply" then
                 check(same(tx:GetInput("Enabled2",at),1) and same(tx:GetInput("Thickness2",at),0.05) and same(tx:GetInput("Red2",at),0.012) and same(tx:GetInput("Green2",at),0.018) and same(tx:GetInput("Blue2",at),0.03),"theme_outline")
                 check(same(tx:GetInput("Enabled3",at),1) and same(tx:GetInput("SoftnessX3",at),1) and same(tx:GetInput("SoftnessY3",at),1),"theme_shadow")
             end

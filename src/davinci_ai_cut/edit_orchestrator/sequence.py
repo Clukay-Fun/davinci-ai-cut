@@ -15,6 +15,8 @@ def compose(bundle, tm, run, baseline, intent, track=None):
         <= {
             "style",
             "moves",
+            "crop",
+            "skin_fit",
             "portrait",
             "test_portrait",
             "grades",
@@ -70,6 +72,12 @@ def compose(bundle, tm, run, baseline, intent, track=None):
         screen=screen(track, moves),
         skipped=skipped,
     )
+    if "skin_fit" in intent:
+        require(intent["skin_fit"] == "zones.1" and "crop" in intent, "人像配准模式无效")
+    if "crop" in intent:
+        from davinci_ai_cut.reference_style.calibration import project_screen
+
+        project_screen(plan, intent["crop"])
     if "portrait" in intent or "grades" in intent:
         from davinci_ai_cut.color_grade.grade import operations
         from davinci_ai_cut.portrait_enhance.plan import build
@@ -122,6 +130,11 @@ def validate_sequence(plan, bundle, tm, run, baseline):
 def enrich(q, plan):
     q["moves"] = [{k: m[k] for k in ("start", "segment", "pivot", "keys")} for m in plan["moves"]]
 
+    if "crop" in plan:
+        q["crop"] = plan["crop"]
+        q["skinFit"] = plan["intent"].get("skin_fit") == "zones.1"
+    if printing := plan.get("intent", {}).get("art", {}).get("typography"):
+        q["printing"] = printing
     if plan.get("motion"):
         q["motion"] = [
             {k: v[k] for k in ("segment", "kind", "start", "end", "keys", "width", "color")}
@@ -140,6 +153,8 @@ def enrich(q, plan):
 
 
 def readback(q, r):
+    if "crop" in q:
+        require(int(r.get("registered", 0)) == len(q["spans"]), "构图校准回读不完整")
     if "headline" in q:
         from .headline import verify_identity
 

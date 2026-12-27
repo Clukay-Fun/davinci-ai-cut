@@ -33,14 +33,21 @@ class Video(NamedTuple):
     time_base: Fraction
 
 
-def decode(path, roi, index=None, *, detail=False):
+def decode(path, roi, index=None, *, detail=False, spatial=None):
     x, y, w, h = roi
     require(0 <= x < x + w <= 1 and 0 <= y < y + h <= 1, "无效的归一化检查区域")
     width, height = (2 * WIDTH, 2 * HEIGHT) if detail else (WIDTH, HEIGHT)
     pixels = width * height
+    pre = post = ""
+    if spatial:
+        from davinci_ai_cut.reference_style.calibration import balance_filter, framing_filter
+
+        pre = framing_filter(spatial["crop"])
+        if spatial["balance"]:
+            post = balance_filter(spatial["balance"])
     filters = (
-        f"showinfo=checksum=0,crop=iw*{w}:ih*{h}:iw*{x}:ih*{y},"
-        f"scale={width}:{height}:flags=area,format=gray"
+        f"showinfo=checksum=0,{pre}crop=iw*{w}:ih*{h}:iw*{x}:ih*{y},"
+        f"scale={width}:{height}:flags=area,{post}format=gray"
     )
     # Read PTS from the same decode that supplies the pictures. Do not interpolate,
     # pad, force a frame rate or count packets in decode rather than display order.
@@ -248,8 +255,26 @@ def audit(cut, copy, roi=ROI, radius=2, *, detail=False):
     require(all(not copy.samefile(paths[k]) for k in ("source", "before", "after")), "需独立重渲染")
     spans = segments(tm)
     idx = tm.source["video_stream_index"]
+    plan = load(cut / "edit-plan.json")
+    require(digest(plan) == state["plan"], "工程计划指纹不符")
+    spatial = None
+    if "crop" in plan:
+        # Apply the bound *spatial* projection to both controls. Never shift
+        # a time or fit the crop anew to whichever candidate happens to win.
+        colors = plan.get("colors", [])
+        balance = None
+        if len(colors) == len(spans) and all(v["params"] == colors[0]["params"] for v in colors):
+            balance = colors[0]["params"]
+        spatial = dict(crop=plan["crop"], balance=balance)
     pictures = {
-        k: decode(p, roi, idx if k == "source" else None, detail=detail) for k, p in paths.items()
+        k: decode(
+            p,
+            roi,
+            idx if k == "source" else None,
+            detail=detail,
+            spatial=spatial if k in ("source", "before") else None,
+        )
+        for k, p in paths.items()
     }
     report = evidence(spans, tm.fps, pictures, radius)
     pcm = {k: decoded_audio(paths[k], tm, spans[-1][1]) for k in ("before", "after", "copy")}
@@ -263,6 +288,7 @@ def audit(cut, copy, roi=ROI, radius=2, *, detail=False):
         video_stream_index=idx,
         pcm=pcm,
         roi=roi,
+        spatial_control=spatial,
         radius=radius,
         sample_size=[2 * WIDTH, 2 * HEIGHT] if detail else [WIDTH, HEIGHT],
         gates=dict(

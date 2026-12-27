@@ -154,6 +154,117 @@ def test_only_current_quotes_and_profile_geometry_are_compiled(profile, tmp_path
         visual.direct_art(tmp_path, data, None, True, tm, "1.1")
 
 
+@pytest.fixture
+def calibrated(profile):
+    report = load(profile)
+    report.pop("digest")
+    ink = dict(
+        face="Regular",
+        size=0.1,
+        spacing=1,
+        stroke=0.02,
+        opacity=1,
+        shadow=1,
+        shadow_alpha=0.6,
+        dx=0.01,
+        dy=-0.01,
+    )
+    source = dict(size=42, sha256="b" * 64)
+    report["annotations"].update(
+        schema_version="1.1",
+        calibration=dict(
+            source_sha256=source["sha256"],
+            title_cues=[1, 2],
+            typography=dict(
+                title=ink | dict(font="Kaiti SC"),
+                subtitle=ink | dict(font="Source Han Sans SC"),
+                title_gap=0.041,
+                title_offset=0,
+            ),
+            registered=dict(
+                crop=dict(scale=1, x=0, y=0),
+                balance=dict(slope=[1] * 3, offset=[0] * 3, power=[1] * 3, saturation=1),
+                skin=dict(light=0.2, tone=0.2, soften=0.1),
+            ),
+        ),
+    )
+    report["measurements"]["cue_fit"] = dict(
+        samples=[
+            dict(
+                cue=i,
+                signature=digest(text),
+                length=len(text),
+                line_break=2,
+                first=30 * i,
+                stop=30 * (i + 1),
+                phrases=[dict(end=2, first=0, stop=12), dict(end=len(text), first=12, stop=30)],
+            )
+            for i, text in enumerate(("本期提醒", "核实来电"), 1)
+        ],
+        max_width=0.8,
+        line_step=0.04,
+        wrap_em=12,
+    )
+    path = profile.with_name("校准.json")
+    publish(path, report | dict(digest=digest(report)))
+    return dict(
+        style_profile=dict(path=str(path), identity=fingerprint(path)),
+        snapshot=dict(video=source, script=report["annotations"]["srt"]),
+    )
+
+
+@pytest.mark.parametrize("changed", ["video", "script", "unbound"])
+def test_only_same_recording_and_script_keep_reference_word_onsets(calibrated, changed):
+    original = intake.reference(calibrated)
+    if changed == "unbound":
+        calibrated.pop("snapshot")
+    else:
+        calibrated["snapshot"][changed] = dict(sha256="f" * 64, size=15)
+    adapted = intake.reference(calibrated)
+    assert "title_cues" not in adapted
+    assert ("registered" in adapted) == (changed == "script")
+    for before, after in zip(
+        original["cue_fit"]["samples"], adapted["cue_fit"]["samples"], strict=True
+    ):
+        assert before["groups"][-1] == dict(end=4, progress=4000)
+        assert after == before | dict(groups=[])
+
+
+def test_verified_title_requires_whole_reference_sentence_after_v1_split(calibrated):
+    spec = intake.reference(calibrated)
+    cues = [dict(id=1, text="本期\n提醒", review=False), dict(id=2, text="核实来电", review=False)]
+    data = dict(
+        cues=cues,
+        style_profile=spec,
+        title_rows=2,
+        card_options=["none"],
+        profile_sha256=calibrated["style_profile"]["identity"]["sha256"],
+    )
+    choice = dict(title=[], card_finish="none")
+    art = visual.compile_art(choice, data)
+    assert [r["fragments"][0]["text"] for r in art["title"]] == ["本期提醒", "核实来电"]
+    with pytest.raises(ValueError, match="整句证据"):
+        visual.compile_art(choice, data | dict(style_profile=spec | dict(cue_fit={})))
+    cues[0]["text"], cues[1]["text"] = "本期", "提醒"
+    with pytest.raises(ValueError, match="参考原句"):
+        visual.compile_art(choice, data)
+
+
+@pytest.mark.parametrize("weight,face", [("medium", "Regular"), ("bold", "Bold")])
+def test_legacy_handwritten_caption_selects_supported_kaiti_weight(profile, weight, face):
+    spec = intake.reference(
+        dict(style_profile=dict(path=str(profile), identity=fingerprint(profile)))
+    )
+    spec["parameters"]["subtitles"].update(font_style="handwritten", weight=weight)
+    art = visual.compile_art(
+        dict(title=[], card_finish="none"),
+        dict(style_profile=spec, title_rows=0, card_options=["none"], profile_sha256="a" * 64),
+    )
+    style = director.reference_style(dict(focus=[], reason="手写字幕"), spec, art, [])
+    assert (style["font"], style["face"]) == ("Kaiti SC", face)
+    _check(style, director.STYLE_REQUEST)
+
+
 def test_review_uses_safe_profile_and_actual_frames_without_director_opinion(
     profile, tmp_path, monkeypatch
 ):
@@ -203,3 +314,49 @@ def test_review_uses_safe_profile_and_actual_frames_without_director_opinion(
     result = review.inspect(tmp_path, SimpleNamespace(fps=30), style_profile=spec)
     assert result == load(tmp_path / "review.json")
     assert result["listen"] == "pending" and result["verification"]["fidelity"] == "待核实"
+
+
+def test_registered_effects_are_atomic_across_cuts(calibrated):
+    from davinci_ai_cut.reference_style.calibration import bind
+
+    spec = intake.reference(calibrated)
+    span = SimpleNamespace(timeline_start=0, timeline_end=1, source_start=0)
+    for n in (16, 17):
+        tm = SimpleNamespace(kept_segments=[span] * n, fps=30)
+        ops = [dict(segment=i, cue=i + 1) for i in range(n)]
+        intent = dict(grades=[], portrait=[], moves=[])
+        notices = bind(intent, spec, tm, ops)
+        assert not intent["grades"]  # identity CDL is not a correction
+        if n == 16:
+            assert not notices and len(intent["portrait"]) == 48
+        else:
+            assert notices[0]["module"] == 10 and not intent["portrait"]
+    spec["registered"]["balance"]["power"][1] = 0.96
+    bind(intent, spec, tm, ops)
+    assert len(intent["grades"]) == 17 and not intent["portrait"]
+    with pytest.raises(ValueError, match="第二套"):
+        bind(intent, spec, tm, ops)
+
+
+def test_registered_geometry_and_native_diagnostic_guards(calibrated):
+    from davinci_ai_cut.reference_style import calibration as cal
+
+    crop = dict(scale=1.1, x=0.02, y=-0.01)
+    plan = dict(moves=[], screen={"0": [0.3, 0.4, 0.5, 0.6], "1": None})
+    cal.project_screen(plan, crop)
+    assert plan["screen"]["0"] == pytest.approx([0.30, 0.38, 0.52, 0.60])
+    assert plan["screen"]["1"] is None
+    assert "crop=1080:1920:32:77" in cal.framing_filter(crop)
+    with pytest.raises(ValueError, match="画布边缘"):
+        cal.check_crop(crop | dict(scale=1))
+    with pytest.raises(ValueError, match="裁切人脸"):
+        cal.project_screen(dict(moves=[], screen={"0": [0.2, 0.3, 0.96, 0.6]}), crop)
+    spec = intake.reference(calibrated)
+    params = spec["registered"]["balance"]
+    params["offset"][1] = "0;movie"
+    with pytest.raises(ValueError):
+        cal.balance_filter(params)
+    ink = spec["typography"]
+    ink["title"]["weight_edge"] = 0.015
+    with pytest.raises(ValueError, match="字重补偿"):
+        cal.check_type(ink)

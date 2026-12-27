@@ -19,6 +19,8 @@ from davinci_ai_cut.edit_orchestrator.model import fields, many, number, string
 from davinci_ai_cut.edit_orchestrator.plan import _check
 from davinci_ai_cut.edit_orchestrator.verify import video_selector
 
+from .calibration import CALIBRATION, projection
+
 UNIT = number(0, 1)
 RGB = string("#[0-9A-Fa-f]{6}")
 FONT = string("sans|serif|handwritten|unknown")
@@ -99,8 +101,17 @@ ANNOTATIONS = fields(
 )
 
 
+CALIBRATED = fields(
+    **(ANNOTATIONS["properties"] | dict(schema_version=dict(const="1.1"), calibration=CALIBRATION))
+)
+
+
 def _validate(notes, frames):
-    _check(notes, ANNOTATIONS, "style")
+    if isinstance(notes, dict) and notes.get("schema_version") == "1.1":
+        _check(notes, CALIBRATED, "style")
+        projection(notes, {})
+    else:
+        _check(notes, ANNOTATIONS, "style")
     for name, section in notes["sections"].items():
         for row in section["ranges"]:
             require(row["start"] < row["end"] <= frames, f"参考时间越界 {name}")
@@ -140,7 +151,7 @@ def _consistent(notes, facts):
             )
 
 
-def load_profile(path: Path, identity: dict | None = None) -> dict:
+def load_profile(path: Path, identity: dict | None = None, *, inputs=None) -> dict:
     """Validate the local report, then project only whitelisted parameters for the model."""
     path = path.absolute()
     actual = fingerprint(path)
@@ -161,7 +172,19 @@ def load_profile(path: Path, identity: dict | None = None) -> dict:
         _consistent(notes, facts)
     except (TypeError, KeyError, IndexError) as exc:
         raise ValueError("风格测量字段错误") from exc
-    return {k: notes[k] for k in ("schema_version", "parameters")}
+    result = {k: notes[k] for k in ("schema_version", "parameters")}
+    if "calibration" in notes:
+        from .cue_fit import project
+
+        inputs = inputs or {}
+        result.update(projection(notes, inputs))
+        result["cue_fit"] = project(facts["cue_fit"])
+        # Identical wording on a different take may have very different pacing.
+        # Keep the measured wraps, but let current speech tokens drive the reveal.
+        if "registered" not in result or inputs.get("script") != notes["srt"]:
+            for sample in result["cue_fit"]["samples"]:
+                sample["groups"] = []
+    return result
 
 
 def _ocr(samples, cues):
@@ -445,6 +468,13 @@ def analyze(
             paths[0], source["video_stream_index"], fps, review["caption_samples"]
         ),
     )
+    if "calibration" in notes:
+        from .cue_fit import measure
+
+        require((stats["width"], stats["height"]) == (1080, 1920), "校准仅验证 1080×1920")
+        stats["cue_fit"] = measure(
+            paths[0], source["video_stream_index"], fps, review["caption_samples"], cues
+        )
     _consistent(notes, stats)
     require([fingerprint(p) for p in paths] == before, "参考文件测量中变化")
     data = dict(

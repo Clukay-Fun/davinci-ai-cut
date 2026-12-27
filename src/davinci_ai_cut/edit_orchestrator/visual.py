@@ -1,13 +1,13 @@
 """Bind a checked reference specification before adapting the current script."""
 
+from davinci_ai_cut.reference_style.calibration import FACE, FONT, PRINT, TITLE_IDS, check_type
+
 from .baseline import require
 from .model import ask, fields, many, number, string
 from .plan import _check, segments
 
 BAND_HEIGHT = 0.138
-FONT = string("Source Han Sans SC|Source Han Serif SC")
 HEX = string("#[A-Fa-f0-9]{6}")
-FACE = string("Regular|Medium|Bold")
 ROW = fields(
     fragments=many(fields(cue=number(1, 9999, "integer"), text=string(r"[\w一-鿿]{1,16}")), 3),
     separator=string("space|bar|none|dot"),
@@ -44,7 +44,8 @@ WITH_SURFACE = fields(
 REFERENCE_BRIEF = """只把 style_profile 的已核对参数适配到当期画面与当期原文。
 不自行选择另一套风格。不复用参考片的标题、事实、标识、人物、片尾口号、网页或音乐。
 给出简短中文单行依据。direction 说明参考中可复用的规则，exclusions 记录不可迁移项及原因。
-按 title_rows 提取当期主题；为 0 时 title 必须为空。每行 1–3 个来自当期原文的
+若 verified_whole_rows 为真，title 留空，由本机按同一原稿已核对行号确定标题，不再另选。\
+否则按 title_rows 提取当期主题；为 0 时 title 必须为空。每行 1–3 个来自当期原文的
 连续词组 fragments，cue 是 cues.id，text 仅含连续原字词或数字，不含标点。
 不引用 review 句，不拆分数字、单位、否定或条件。每行建议 6–13 字，避免照抄整句、
 提前揭示转折或与字幕重复结论。separator 为 none、space、bar 或 dot。
@@ -73,12 +74,15 @@ REFERENCE_ART = fields(
         center_y=number(0.79, 0.91),
     ),
 )
+REFERENCE_ART["properties"].update(typography=PRINT, title_cues=TITLE_IDS)
 SEPARATORS = {"space": " ", "dot": " · ", "bar": "｜", "none": ""}
 
 
 def font_for(style):
     # Verified local families only. Never request an unlicensed reference font.
-    return "Source Han Serif SC" if style in ("serif", "handwritten") else "Source Han Sans SC"
+    return {"handwritten": "Kaiti SC", "serif": "Source Han Serif SC"}.get(
+        style, "Source Han Sans SC"
+    )
 
 
 def reference_layout(data, tm, required):
@@ -101,6 +105,29 @@ def compile_art(choice, data):
 
     params = data["style_profile"]["parameters"]
     title, text = params["title"], params["subtitles"]
+    spec = data["style_profile"]
+    printing = spec.get("typography")
+    extras = {}
+    if printing:
+        check_type(printing)
+        extras["typography"] = printing
+    if ids := spec.get("title_cues"):
+        from .baseline import digest
+
+        lookup = {c["id"]: c["text"].replace("\n", "") for c in data["cues"] if not c["review"]}
+        require(all(i in lookup for i in ids), "校准标题缺少可靠原文")
+        # V1 may split one source sentence into multiple separately timed cues.
+        # A matching index alone does not prove the whole verified row survived.
+        signatures = {s["cue"]: s["signature"] for s in spec.get("cue_fit", {}).get("samples", [])}
+        require(
+            all(signatures.get(i) == digest(lookup[i]) for i in ids),
+            "校准标题与参考原句不符或缺少整句证据",
+        )
+        choice = choice | dict(
+            title=[dict(fragments=[dict(cue=i, text=lookup[i])], separator="none") for i in ids],
+            title_strategy="同一原片、同一原稿，按核对的样片标题整句分行",
+        )
+        extras["title_cues"] = ids
     require(len(choice["title"]) == data["title_rows"], "标题行数与样片不符")
     require(choice["card_finish"] in data["card_options"], "图卡位置或形式不受样片支持")
     center = min(0.889, max(0.811, title["center_y"]))
@@ -108,22 +135,34 @@ def compile_art(choice, data):
     for i, line in enumerate(choice["title"]):
         caption = SEPARATORS[line["separator"]].join(p["text"] for p in line["fragments"])
         require(caption, "主题缺少当期引用")
-        size = min(0.1, 0.815 / advance_width(caption, 1))
+        heading = printing["title"] if printing else {}
+        gap = printing["title_gap"] if printing else 0.042
+        offset = printing["title_offset"] if printing else 0
+        limit = 0.91 if printing else 0.815
+        size = min(
+            heading.get("size", 0.1),
+            limit / (advance_width(caption, 1) * heading.get("spacing", 1)),
+        )
         require(size >= 0.075, "参考标题过长，请缩短当期原文引用")
         rows.append(
             dict(
                 **line,
                 size=round(size, 6),
                 x=0.5,
-                y=round(center + ((len(choice["title"]) - 1) / 2 - i) * 0.042, 6),
-                font=font_for(title["font_style"]),
-                face="Bold",
+                y=round(center + offset + ((len(choice["title"]) - 1) / 2 - i) * gap, 6),
+                font=heading.get("font", font_for(title["font_style"])),
+                face=heading.get("face", "Bold"),
                 ink=title["ink"],
             )
         )
     shape = title["backdrop"] if rows else "none"
     ceiling = {"none": 0, "band": 0.65, "local": 0.22}[shape]
+    font = printing["subtitle"]["font"] if printing else font_for(text["font_style"])
+    weight = text["weight"]
+    if weight == "unknown" or (font == "Kaiti SC" and weight == "medium"):
+        weight = "regular"
     return choice | dict(
+        **extras,
         profile_sha256=data["profile_sha256"],
         title=rows,
         surface=dict(
@@ -135,8 +174,8 @@ def compile_art(choice, data):
         ),
         palette=dict(primary=title["ink"], secondary=text["fill"], accent=text["accent"]),
         subtitle=dict(
-            font=font_for(text["font_style"]),
-            face="Regular" if text["weight"] == "unknown" else text["weight"].title(),
+            font=font,
+            face=printing["subtitle"]["face"] if printing else weight.title(),
             fill=text["fill"],
         ),
     )
@@ -167,6 +206,15 @@ def resolve_rows(art, cues, required=False):
     require(not required or art["title"], "用户要求全局主题")
     require(not art["title"] or art["card_finish"] != "panel", "固定主题下只允许透明比较")
     rows = []
+    printing = art.get("typography")
+    if printing:
+        check_type(printing)
+    ids = art.get("title_cues", [])
+    if ids:
+        require(
+            printing and len(ids) == len(art["title"]) and ids == sorted(set(ids)),
+            "参考标题编号冲突",
+        )
     for v in art["title"]:
         parts = v["fragments"]
         require(parts and all(quote(cues, p) for p in parts), "主题词需逐项引用有效原文")
@@ -177,12 +225,24 @@ def resolve_rows(art, cues, required=False):
         if not sep:
             # Fragments can be individually genuine yet create a new amount together.
             check_boundaries(parts)
-        width = advance_width(text, v["size"])
-        require(width / 2 + 0.085 <= min(v["x"], 1 - v["x"]), "标题估宽越界，请缩短或居中")
+        if ids:
+            cue = ids[len(rows)]
+            require(
+                len(parts) == 1
+                and parts[0]["cue"] == cue
+                and text == "".join(layer["text"] for layer in cues[cue]["layers"]),
+                "参考标题未整句匹配",
+            )
+        width = advance_width(text, v["size"]) * (printing["title"]["spacing"] if printing else 1)
+        require(
+            width / 2 + (0.04 if printing else 0.085) <= min(v["x"], 1 - v["x"]),
+            "标题估宽越界，请缩短或居中",
+        )
         require(
             all(
                 abs(other["y"] - v["y"])
-                >= (0.16 if reference else 0.32) * (other["size"] + v["size"]) + 0.008
+                >= (0.16 if reference else 0.32) * (other["size"] + v["size"])
+                + (0.005 if printing else 0.008)
                 for other in rows
             ),
             "主题行距不足",
@@ -215,7 +275,9 @@ def resolve_rows(art, cues, required=False):
                 height=round(0.56 * v["size"] + 0.009, 6),
             )
     combined = "".join(p["text"] for line in art["title"] for p in line["fragments"])
-    for cue in cues.values():
+    for key, cue in cues.items():
+        if key in ids:
+            continue
         text = "".join(v["text"] for v in cue["layers"]).replace(" ", "")
         require(
             not combined or (text != combined and (len(text) < 4 or text not in combined)),
@@ -232,6 +294,8 @@ def direct_art(root, data, sample, required, tm, protocol="reference.1"):
     require(not required or supported(tm), "当前全局标题仅验证竖屏 1080×1920")
     require(protocol == "reference.1" and data.get("style_profile"), "需要已核对的 Style Profile")
     data = data | reference_layout(data, tm, required)
+    if data["style_profile"].get("title_cues"):
+        data["verified_whole_rows"] = True
     error = ""
     cues = {
         c["id"]: dict(review=c["review"], layers=[dict(text=c["text"].replace("\n", ""))])
