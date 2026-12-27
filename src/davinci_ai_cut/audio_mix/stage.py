@@ -46,6 +46,10 @@ def store_wave(path, data):
     return expected
 
 
+class InsufficientHeadroom(ValueError):
+    """Known preflight refusal before producing clips or contacting Resolve."""
+
+
 def generate(folder, tm, plan):
     def at(i):
         return round(i * RATE / tm.fps)
@@ -55,7 +59,8 @@ def generate(folder, tm, plan):
     require(report["reference_db"] > -60, "无可靠对白参考")
     peak = max(map(abs, voice))
     room = (31000 - peak) / 2
-    require(room > 10, "原声峰值余量不足，保留纯口播")
+    if room <= 10:
+        raise InsufficientHeadroom("原声峰值余量不足，保留纯口播")
     files = {}
     clips = []
     for row in plan["sound"]["layers"]:
@@ -110,6 +115,17 @@ def generate(folder, tm, plan):
     return dict(**report, files=files, clips=clips, mode=plan["sound"]["mode"])
 
 
+def verify_assets(folder, state):
+    manifest = folder / "audio-plan.json"
+    require(not manifest.is_symlink(), "声音计划不能是链接")
+    evidence = load(manifest)
+    require(digest(evidence) == state["sound_plan"], "声音计划被替换")
+    for name, item in evidence["files"].items():
+        require(Path(name).name == name and name.endswith("-local.wav"), "混音文件名错误")
+        require(fingerprint(folder / name)["sha256"] == item["sha256"], "混音文件改变")
+    return evidence
+
+
 def attach(q, folder, state, tm, plan):
     manifest = folder / "audio-plan.json"
     if "sound_plan" not in state:
@@ -118,13 +134,7 @@ def attach(q, folder, state, tm, plan):
         if not manifest.exists():
             publish(manifest, value)
         state["sound_plan"] = digest(value)
-    evidence = load(manifest)
-    require(not manifest.is_symlink() and digest(evidence) == state["sound_plan"], "声音计划被替换")
-    for name, item in evidence["files"].items():
-        path = folder / name
-        require(
-            not path.is_symlink() and fingerprint(path)["sha256"] == item["sha256"], "混音文件改变"
-        )
+    evidence = verify_assets(folder, state)
     q["sound"] = [dict(**v, path=str(folder / v["name"])) for v in evidence["clips"]]
     if q["step"] != "mix":
         q["audioIdentity"] = state["receipts"]["mix"]["audio"]

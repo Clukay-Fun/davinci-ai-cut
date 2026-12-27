@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 
 from davinci_ai_cut.edit_orchestrator.baseline import require
 from davinci_ai_cut.edit_orchestrator.plan import segments
+from davinci_ai_cut.edit_orchestrator.verify import video_selector
 
 
 def frames(tm):
@@ -32,7 +33,7 @@ def _sum(terms):
     return "(" + _sum(terms[:mid]) + "+" + _sum(terms[mid:]) + ")"
 
 
-def locate(path, targets):
+def locate(path, targets, stream_index=None):
     require(targets and len(targets) <= 12000, "采样范围异常")
     found = {}
     with TemporaryDirectory() as folder:
@@ -46,6 +47,8 @@ def locate(path, targets):
                 "-xerror",
                 "-i",
                 str(path),
+                "-map",
+                video_selector(stream_index),
                 "-vf",
                 f"select={expr},scale=400:-2:flags=area",
                 "-fps_mode",

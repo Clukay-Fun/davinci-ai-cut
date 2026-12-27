@@ -23,14 +23,42 @@ def compose(bundle, tm, run, baseline, intent, track=None):
             "replace_image",
             "motion",
             "sound",
+            "accents",
+            "sizes",
         }
         and "revision" not in intent["style"],
         "不支持的联合计划",
     )
     plan = design(bundle, tm, run, baseline, intent["style"])
+    if "sizes" in intent:
+        changes = intent["sizes"]
+        require(type(changes) is dict and 1 <= len(changes) <= 2, "局部字号次数无效")
+        for cue, size in changes.items():
+            alt = design(bundle, tm, run, baseline, intent["style"] | dict(size=size))
+            match = [c for c in alt["operations"] if str(c["cue"]) == cue and not c["review"]]
+            original = [c for c in plan["operations"] if str(c["cue"]) == cue and not c["review"]]
+            require(len(match) == len(original) == 1, "无法独立调整字号")
+            original[0]["layers"] = match[0]["layers"]
+    if "accents" in intent:
+        import re
+
+        changes = intent["accents"]
+        require(type(changes) is dict and 1 <= len(changes) <= 2, "局部强调次数异常")
+        for cue, color in changes.items():
+            layers = [
+                v
+                for c in plan["operations"]
+                if str(c["cue"]) == cue and not c["review"]
+                for v in c["layers"]
+                if v["highlight"]
+            ]
+            require(
+                len(layers) == 1 and re.fullmatch("#[a-fA-F0-9]{6}", color), "强调对象或颜色异常"
+            )
+            layers[0]["fill"] = color
     sample = frames(tm)
     if track is None:
-        track = locate(bundle["video"], sample)
+        track = locate(bundle["video"], sample, tm.source["video_stream_index"])
     require(set(track) == set(map(str, sample)), "人脸采样覆盖不一致")
     moves, skipped = plan_moves(plan["operations"], track, intent["moves"], tm)
     plan.update(

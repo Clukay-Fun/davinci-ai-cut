@@ -52,8 +52,16 @@ def decoded_audio(path, tm, frames):
     return {"samples": samples, "sha256": hashlib.sha256(data).hexdigest()}
 
 
+def video_selector(index):
+    if index is None:
+        # Delivered previews are validated separately as single-video renders.
+        return "0:v:0"
+    require(type(index) is int and index >= 0, "主视频流索引无效")
+    return f"0:{index}"
+
+
 @contextmanager
-def decode(path):
+def decode(path, stream_index=None):
     cmd = [
         "ffmpeg",
         "-v",
@@ -62,7 +70,7 @@ def decode(path):
         "-i",
         str(path),
         "-map",
-        "0:v:0",
+        video_selector(stream_index),
         "-vf",
         "scale=32:32:flags=area",
         "-fps_mode",
@@ -107,6 +115,27 @@ def chroma(frame):
     )
 
 
+def check_baseline(path, bundle, tm):
+    """Check the raw timeline before accepting effects on top of a wrong picture."""
+    index = tm.source["video_stream_index"]
+    differences = []
+    cursor = 0
+    with decode(Path(bundle["video"]), index) as ref, decode(path) as rendered:
+        for start, stop, source in segments(tm):
+            require(source >= cursor and stop > start, "原片取帧范围错误")
+            for _ in range(source - cursor):
+                picture(ref)
+            for _ in range(start, stop):
+                differences.append(distance(picture(ref), picture(rendered)))
+            cursor = source + stop - start
+        require(not rendered.read(1), "基线渲染存在额外画面")
+        while ref.read(65536):
+            pass
+    peak, mean = max(differences), fmean(differences)
+    require(peak < 25 and mean < 10, f"基线与主视频流不符 max={peak:.3f} mean={mean:.3f}")
+    return dict(video_stream_index=index, frames=len(differences), max_mae=peak, mean_mae=mean)
+
+
 def verify(folder, bundle, tm, op):
     paths = [folder / (n + ".mp4") for n in ("before", "after", "restored")]
     spans = segments(tm)
@@ -116,7 +145,7 @@ def verify(folder, bundle, tm, op):
     unchanged, restored, source_diff, affected, ratios = [], [], [], [], []
     luma_diff = []
     with ExitStack() as stack:
-        ref = stack.enter_context(decode(Path(bundle["video"])))
+        ref = stack.enter_context(decode(Path(bundle["video"]), tm.source["video_stream_index"]))
         outputs = [stack.enter_context(decode(p)) for p in paths]
         cursor = 0
         for start, stop, source in spans:

@@ -42,7 +42,7 @@ def analyze(bundle, tm):
         shots.append(dict(segment=i, start=a, end=b, samples=[]))
         for frame in frames:
             targets[src + frame] = i, a + frame
-    with decode(Path(bundle["video"])) as stream:
+    with decode(Path(bundle["video"]), tm.source["video_stream_index"]) as stream:
         for n in range(max(targets) + 1):
             frame = picture(stream)
             if n in targets:

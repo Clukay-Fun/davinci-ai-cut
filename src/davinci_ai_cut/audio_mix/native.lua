@@ -46,4 +46,19 @@ local function sound(p,t)
     out.audio=table.concat(ids,",")
     check(not q.audioIdentity or q.audioIdentity==out.audio,"stale_audio")
     check(t:GetEndFrame()==origin+out.frames,"audio_duration")
+    if q.step=="attenuate" then
+        check(q.project=="DAC_"..q.run.."_restore" and q.uid and q.original and q.uid~=q.original and q.audioIdentity==out.audio,"copy_only")
+        local items=t:GetItemListInTrack("audio",2)
+        check(#items>0,"no_bed")
+        for i,c in ipairs(items) do
+            local row=q.sound[i]
+            check(row.track==2 and same(c:GetProperties().AudioVolume,row.gain) and row.gain>=-54,"unexpected_gain")
+        end
+        for i,c in ipairs(items) do
+            local gain=q.sound[i].gain-6
+            check(c:SetProperties({AudioVolume=gain}) and same(c:GetProperties().AudioVolume,gain),"a2_edit")
+            out.partial="gain"
+        end
+        out.attenuated=#items
+    end
 end

@@ -61,6 +61,10 @@ def context(folder, state):
         action = validate_captions(plan, bundle, tm, state["run"], state["baseline"])
     else:
         action = validate(plan, state["run"], state["baseline"], tm)
+    if "sound_plan" in state:
+        from davinci_ai_cut.audio_mix.stage import verify_assets
+
+        verify_assets(folder, state)
     if action.get("cards"):
         from davinci_ai_cut.visual_insert.assets import stage as stage_art
 
@@ -236,7 +240,7 @@ def request_for(folder, state, bundle, tm, op):
             require(not path.is_symlink(), "备份路径包含链接")
             if path.exists():
                 require(
-                    state["attempt"] > 0 or state["status"] == "inflight",
+                    state["status"] == "inflight" and state["event"] == "intent",
                     "备份目标已存在，禁止覆盖",
                 )
                 verify_drp(path, q)
@@ -340,7 +344,17 @@ def record_intervention(folder, action, reason):
         return s
 
 
+def pending_import(q, state):
+    """An acknowledged import can only be confirmed, never issued a second time."""
+    receipt = state["import_receipt"]
+    require(q["step"] == "prepare" and "prepare" not in state["receipts"], "导入阶段冲突")
+    check_receipt(q | dict(request=receipt["request"]), receipt)
+    return receipt.copy()
+
+
 def advance(folder, send=bridge.call):
+    from davinci_ai_cut.audio_mix.stage import InsufficientHeadroom
+
     with writer():
         state = current(folder)
         step = state["phase"]
@@ -379,30 +393,45 @@ def advance(folder, send=bridge.call):
             if (
                 step == "backup"
                 and ctx[-1].get("schema_version") in ("2.1", "2.3", "2.4", "2.5", "2.6", "2.7")
-                and "preview" not in state
+                and "source_picture" not in state.get("preview", {})
             ):
                 if ctx[-1]["schema_version"] in ("2.3", "2.4", "2.5", "2.6", "2.7"):
                     from .sequence import preview
                 else:
                     from davinci_ai_cut.subtitle_style.evidence import preview
 
+                from .verify import check_baseline
+
+                baseline = check_baseline(output(folder, "before"), ctx[0], ctx[1])
                 evidence = preview(folder, ctx[1], ctx[-1])
+                evidence["source_picture"] = baseline
                 context(folder, state)
                 save(folder, state, "checked_preview", preview=evidence)
-            q = request_for(folder, state, *ctx)
-            save(folder, state, "intent", status="inflight", request=q["request"], error="")
-            response = send(q)
-            if (
-                response.get("error") == "poll_active_job"
-                and state.get("job")
-                and state["job"] == response.get("job")
-                and step in RENDERS
-            ):
-                save(folder, state, "poll", status="rendering")
+            try:
+                q = request_for(folder, state, *ctx)
+            except InsufficientHeadroom as exc:
+                require(
+                    step == "mix" and state["status"] == "ready" and not state["attempt"],
+                    "无法确认混音预检状态",
+                )
+                save(folder, state, "mix_preflight_rejected", status="stopped", error=str(exc))
                 return state
-            if response.get("error") == "busy":
-                raise bridge.Waiting("Resolve 正在渲染")
-            check_receipt(q, response)
+            if step == "prepare" and "import_receipt" in state:
+                response = pending_import(q, state)
+            else:
+                save(folder, state, "intent", status="inflight", request=q["request"], error="")
+                response = send(q)
+                if (
+                    response.get("error") == "poll_active_job"
+                    and state.get("job")
+                    and state["job"] == response.get("job")
+                    and step in RENDERS
+                ):
+                    save(folder, state, "poll", status="rendering")
+                    return state
+                if response.get("error") == "busy":
+                    raise bridge.Waiting("Resolve 正在渲染")
+                check_receipt(q, response)
             if step == "prepare":
                 # The media importer can settle after SaveProject returns. Only repeat
                 # the save within this same locked import, rechecking all identities.
@@ -414,7 +443,15 @@ def advance(folder, send=bridge.call):
                     objects=response["objects"],
                     balance=response["balance"],
                 )
-                save(folder, state, "imported", import_receipt=response, request=follow["request"])
+                save(
+                    folder,
+                    state,
+                    "imported",
+                    status="inflight",
+                    import_receipt=response,
+                    request=follow["request"],
+                    error="",
+                )
                 result = send(follow)
                 check_receipt(follow, result)
                 response["confirmed"] = result["request"]
@@ -468,16 +505,31 @@ def advance(folder, send=bridge.call):
             save(folder, state, "wait", status="waiting", error=str(exc))
         except (ValueError, OSError, KeyError, TypeError, OverflowError, DavinciAiCutError) as exc:
             n = state["attempt"] + 1
+            conflict = step == "restore" and response.get("error") == "restore_conflict"
             save(
                 folder,
                 state,
                 "failed",
                 attempt=n,
-                status="stopped" if step == "done" or n > state["limit"] else "retry",
+                status="stopped" if conflict or step == "done" or n > state["limit"] else "retry",
                 error=str(exc),
                 partial=response,
             )
         return state
+
+
+def dry_only(state):
+    return (
+        state["phase"] == "mix"
+        and state.get("event") == "mix_preflight_rejected"
+        and state["status"] == "stopped"
+        and "sound_plan" not in state
+        and not state.get("job")
+        and not state.get("partial")
+        and not {"mix", "mixed"} & state["receipts"].keys()
+        and {"checkpoint", "after"} <= state["artifacts"].keys()
+        and state["receipts"]["after"]["render"] == "Complete"
+    )
 
 
 def authorize_switch(folder, send=bridge.call):
@@ -496,7 +548,9 @@ def authorize_switch(folder, send=bridge.call):
         and not old.get("job")
     )
     require(
-        rejected or (old["phase"] == "done" and old["status"] == "verified" and old.get("proof")),
+        rejected
+        or dry_only(old)
+        or (old["phase"] == "done" and old["status"] == "verified" and old.get("proof")),
         "前任务尚未完成",
     )
     last = (

@@ -30,8 +30,19 @@ def _invalid(value):
     raise ValueError(f"非法 JSON 数值 {value}")
 
 
-def load(path: Path):
-    return json.loads(path.read_bytes(), object_pairs_hook=_unique, parse_constant=_invalid)
+def verified_bytes(path: Path, identity):
+    require(path.is_file() and path.resolve() == path, "输入路径不安全")
+    data = path.read_bytes()
+    require(
+        {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()} == identity,
+        "内容与准入指纹不符",
+    )
+    return data
+
+
+def load(path: Path, *, identity=None):
+    raw = path.read_bytes() if identity is None else verified_bytes(path, identity)
+    return json.loads(raw, object_pairs_hook=_unique, parse_constant=_invalid)
 
 
 def canonical(obj):

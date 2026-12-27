@@ -24,7 +24,10 @@ def quote(cues, line):
     stop = start + len(text)
     # Do not isolate part of a number, unit or a negated expression.
     for token in re.finditer(
-        r"[0-9]+(?:[.,][0-9]+)*(?:万|亿)?(?:元|%|％)?|(?:不|没|无|非|未|勿).+", body
+        r"(?:不|没|无|非|未|勿).+|"
+        r"[+＋−－负-]?[¥￥$]?(?:\d+(?:[.,，．]\d+)*|[零〇一二两三四五六七八九十百千万亿]+)"
+        r"[十百千万亿]*(?:美元|欧元|港元|元|%|％)?",
+        body,
     ):
         if (
             token.start() < stop

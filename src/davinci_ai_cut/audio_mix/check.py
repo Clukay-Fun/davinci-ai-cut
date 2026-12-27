@@ -56,9 +56,9 @@ def validate(dry, wet, layers):
     )
 
 
-def compare(folder, tm, plan, frames):
+def compare(folder, tm, plan, frames, *, restored=None):
     original = folder / "after.mp4"
-    mixed = folder / "mixed.mp4"
+    mixed = restored if restored is not None else folder / "mixed.mp4"
     report = load(folder / "audio-plan.json")
     audio = decoded_audio(mixed, tm, frames)
     dry, wet = pcm(original), pcm(mixed)
@@ -72,7 +72,8 @@ def compare(folder, tm, plan, frames):
         start = at(row["start"])
         n = at(row["stop"]) - start
         offset = at(row["offset"])
-        gain = 10 ** (row["gain"] / 20)
+        delta = -6 if restored is not None and row["track"] == 2 else 0
+        gain = 10 ** ((row["gain"] + delta) / 20)
         values = data[row["name"]][offset : offset + n]
         require(start + len(values) <= len(dry) and abs(len(values) - n) <= 2, "音轨样本区间错误")
         layers.append((start, array("i", (round(x * gain) for x in values))))

@@ -26,7 +26,7 @@ def verify_grades(folder, bundle, tm, plan):
     summary = []
     with ExitStack() as stack:
         outputs = [stack.enter_context(decode(p)) for p in paths]
-        ref = stack.enter_context(decode(Path(bundle["video"])))
+        ref = stack.enter_context(decode(Path(bundle["video"]), tm.source["video_stream_index"]))
         cursor = 0
         for i, (start, end, src) in enumerate(spans):
             for _ in range(src - cursor):

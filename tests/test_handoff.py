@@ -1,0 +1,64 @@
+from fractions import Fraction
+
+import pytest
+
+from davinci_ai_cut.edit_orchestrator import handoff
+from davinci_ai_cut.edit_orchestrator.store import publish
+from davinci_ai_cut.fcpxml_builder import build_timeline_map
+
+
+def test_review_joins_preserve_both_sources_and_exact_remainder():
+    fps = Fraction(30000, 1001)
+    tm = build_timeline_map(
+        121 / fps + Fraction(1, 100), fps, [(1 / fps, 10 / fps), (50 / fps, 60 / fps)]
+    )
+    cues = [dict(start_ms=62, script="50元"), dict(start_ms=2200, script="结束")]
+    result = handoff.listening_points(tm, 102, cues)
+    assert result["listen_at_ms"] == [0, 33, 62, 1368, 2200, 3370]
+    edges = result["listening_map"]
+    assert edges["status"] == "pending" and edges["partial_tail"] == "1/100"
+    assert edges["joins"] == [
+        dict(
+            frame=1,
+            timeline="1001/30000",
+            source_before_end="1001/30000",
+            source_after_start="1001/3000",
+        ),
+        dict(
+            frame=41,
+            timeline="41041/30000",
+            source_before_end="1001/600",
+            source_after_start="1001/500",
+        ),
+    ]
+    for n in (101, 103):
+        with pytest.raises(ValueError, match="尾端"):
+            handoff.listening_points(tm, n, cues)
+
+
+def test_no_cut_or_partial_frame_does_not_imply_audio_approval():
+    tm = build_timeline_map(Fraction(2), Fraction(30), [])
+    result = handoff.listening_points(tm, 60, [])
+    assert result["listen_at_ms"] == [0, 1967]
+    assert result["listening_map"]["joins"] == []
+    assert result["listening_map"]["partial_tail"] == "0/1"
+    assert result["listening_map"]["status"] == "pending"
+
+
+def test_conflicting_listen_guide_is_not_reused_or_overwritten(tmp_path, monkeypatch):
+    index = dict(
+        job="job",
+        version="version",
+        media=[],
+        listen_at_ms=[0, 210],
+        listening_map=dict(status="pending"),
+    )
+    monkeypatch.setattr(handoff, "execution_index", lambda *a: index)
+    path = tmp_path / "execution.json"
+    publish(path, index)
+    saved = path.read_bytes()
+    assert handoff.audit(tmp_path, None, None) == path
+    index["listening_map"]["status"] = "passed"
+    with pytest.raises(ValueError, match="执行证据"):
+        handoff.audit(tmp_path, None, None)
+    assert path.read_bytes() == saved
