@@ -9,8 +9,8 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import bridge, driver
-from .baseline import canonical, digest, load, require
+from . import bridge, driver, quality
+from .baseline import canonical, digest, fingerprint, load, require
 from .intake import options, prepare, reference
 from .store import admission, current, private, publish, records, submit, writer
 
@@ -122,7 +122,7 @@ def watch(root, fd):
             return
         used = sum(load(p)["state"] == "worker_interrupted" for p in events(root))
         if used >= limit:
-            record(root, "stopped", reason="工作进程恢复次数耗尽", code=result.returncode)
+            stop(root, RuntimeError("工作进程恢复次数耗尽"), code=result.returncode)
             return
         record(root, "worker_interrupted", code=result.returncode)
         time.sleep(3)
@@ -287,15 +287,27 @@ def reduce_effects(state, intent):
     return out if out != intent else None
 
 
+def stop(root, exc, **data):
+    try:
+        fields = quality.failure(root, status(root)["job"], exc)
+    except Exception as error:
+        fields = dict(reason_code="evidence_error", error=type(error).__name__)
+    record(root, "stopped", reason=str(exc)[:900], kind=type(exc).__name__, **fields, **data)
+
+
 def run(root):
+    if status(root)["state"] in ("stopped", "delivered"):
+        return
+    try:
+        _run(root)
+    except Exception as exc:
+        stop(root, exc)
+        raise
+
+
+def _direct(root, bundle, tm, config, hashes):
     from .director import direct
 
-    config = load(root / "job.json")
-    require(config["allow_model"] is True, "缺少模型授权")
-    reference(config)
-    record(root, "intake")
-    bundle, tm = prepare(root, config)
-    record(root, "direct")
     path = root / "selection.json"
     if not path.exists():
         selection = direct(root, bundle, tm, config)
@@ -311,8 +323,7 @@ def run(root):
     from .visual import direct_art
 
     require("design_attempt" in selection, "无样片适配记录，不能复用旧导演结果")
-    admitted = load(root / "admitted.json")
-    data = material(bundle, tm, config, admitted["hashes"])
+    data = material(bundle, tm, config, hashes)
     sample = source_sample(root, bundle, tm, data)
     art, design_attempt = direct_art(
         root, data, sample, config["require_title"], tm, config["direction_schema"]
@@ -339,6 +350,22 @@ def run(root):
         == translate(trace["response"]["result"], bundle, tm, config, art, data) | metadata,
         "导演版本冲突",
     )
+    return selection, data["style_profile"]
+
+
+def _run(root):
+    config = load(root / "job.json")
+    require(config["allow_model"] is True, "缺少模型授权")
+    profile = reference(config)
+    record(root, "intake")
+    bundle, tm = prepare(root, config)
+    admitted = load(root / "admitted.json")
+    requirements = quality.build_requirements(
+        status(root)["job"], config, bundle, admitted["hashes"], tm, profile
+    )
+    quality.checkpoint(root / "requirements.json", requirements)
+    record(root, "direct", requirements=digest(requirements))
+    selection, selected_profile = _direct(root, bundle, tm, config, admitted["hashes"])
     previous = Path(config["previous"]) if config["previous"] else None
     try:
         first = execute(root, 0, previous, bundle, selection["intent"], config["retries"])
@@ -381,17 +408,28 @@ def run(root):
         record,
         style_profile=reference(config),
     )
-    from .handoff import audit, write_brief
+    from .handoff import audit, brief_text, write_brief
 
-    require(reference(config) == data["style_profile"], "Style Profile 在执行期间发生变化")
+    require(profile == reference(config) == selected_profile, "Style Profile 在执行期间发生变化")
     result["style_profile"] = config["style_profile"]["identity"]
+    assessment = quality.release(root, result, requirements)
+    result["quality"] = dict(
+        report="quality.json",
+        sha256=fingerprint(root / "quality.json")["sha256"],
+        requirements=digest(requirements),
+        warnings=len(assessment["issues"]),
+    )
     audit(root, result, tm)
+    text = brief_text(root, result)
+    # Indexing the project and media can take time. Rebind the selected artifacts
+    # and exact evidence again immediately before publishing either entry point.
+    require(quality.release(root, result, requirements) == assessment, "发布前质量证据改变")
+    brief = write_brief(root, result, prepared=text)
     report = root / "delivery.json"
     if not report.exists():
         publish(report, result)
     require(not report.is_symlink(), "交付记录不可为链接")
     require(load(report) == result, "交付记录与当前产物冲突")
-    brief = write_brief(root, result)
     record(
         root,
         "delivered",
@@ -399,6 +437,7 @@ def run(root):
         project=result["project"],
         report=str(report),
         brief=str(brief),
+        quality="quality.json",
     )
 
 
@@ -415,6 +454,9 @@ if __name__ == "__main__":
             watch(here, int(descriptor))
         elif mode == "work":
             run(here)
+        if status(here)["state"] == "stopped":
+            sys.exit(2)
     except Exception as e:
-        record(here, "stopped", reason=str(e)[:900], kind=type(e).__name__)
+        if status(here)["state"] not in ("stopped", "delivered"):
+            stop(here, e)
         sys.exit(2)
