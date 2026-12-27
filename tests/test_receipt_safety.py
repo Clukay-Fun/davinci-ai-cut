@@ -101,3 +101,21 @@ def test_resume_observes_terminal_state_inside_lock(tmp_path, monkeypatch, termi
     monkeypatch.setattr(worker, "status", lambda _: next(states))
     monkeypatch.setattr(worker.subprocess, "Popen", lambda *a, **kw: pytest.fail("重复接管"))
     assert worker.launch(tmp_path)["state"] == terminal
+
+
+def test_console_keeps_code_after_indented_comment(tmp_path):
+    import shutil
+    import subprocess
+
+    swift = shutil.which("swift")
+    if not swift:
+        pytest.skip("Resolve 入口需 macOS Swift 工具")
+    text = bridge.SWIFT.read_text()
+    flatten = text[
+        text.index("  let body = program.split") : text.index('  let line = "do local q=')
+    ]
+    sample = 'let program = "if ok then\\n    -- guard\\nprint(1)\\nend"\n'
+    path = tmp_path / "check.swift"
+    path.write_text("import Foundation\n" + sample + flatten + "print(body)\n")
+    actual = subprocess.check_output([swift, str(path)], text=True)
+    assert actual.strip() == "if ok then print(1) end"
