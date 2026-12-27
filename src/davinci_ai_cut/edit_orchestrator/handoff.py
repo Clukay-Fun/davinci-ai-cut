@@ -49,9 +49,14 @@ def execution_index(root, result, tm):
     folder = root / result["cut"]
     state = current(folder)
     plan = load(folder / "edit-plan.json")
+    if plan.get("headlines"):
+        from .headline import verify_carrier
+
+        verify_carrier(folder, plan)
     assets = [
         *sorted((folder / "media").iterdir()),
         *sorted(folder.glob("art-*.png")),
+        *sorted(folder.glob("theme-alpha.mov")),
         *sorted(folder.glob("sound*-local.wav")),
     ]
     if plan.get("sound"):

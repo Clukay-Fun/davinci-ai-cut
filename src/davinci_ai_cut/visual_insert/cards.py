@@ -74,6 +74,23 @@ def cards(plan, tm):
         if any(not quote(cues, line) or line["cue"] > v["first"] for line in lines):
             skipped.append(skipped_row | dict(reason="unsupported_quote"))
             continue
+        finish = intent.get("art", {}).get("card_finish")
+        if finish and not illustration:
+            spoken = [
+                "".join(layer["text"] for layer in cue["layers"]).replace(" ", "")
+                for cue in cues.values()
+                if a < cue["end"] and b > cue["start"]
+            ]
+            quotes = [line["text"].replace(" ", "") for line in lines]
+            # An extra text layer must bring a new relation or a prior fact.
+            if (
+                not v["reason"].strip()
+                or len(set(quotes)) != len(quotes)
+                or any(all(q in sentence for q in quotes) for sentence in spoken)
+                or any(q in spoken for q in quotes)
+            ):
+                skipped.append(skipped_row | dict(reason="redundant_copy"))
+                continue
         if illustration:
             if b - a < round(5 * tm.fps):
                 skipped.append(skipped_row | dict(reason="still_handle"))
@@ -101,6 +118,7 @@ def cards(plan, tm):
             continue
         result.append(
             dict(
+                **({"finish": finish} if finish else {}),
                 id=f"card-{i}",
                 action="fusion.card",
                 index=i,
@@ -143,7 +161,8 @@ def cards(plan, tm):
 
 def bundle_cards(q, plan, folder):
     q["cards"] = [
-        {
+        {k: v[k] for k in ("finish",) if k in v}
+        | {
             k: v[k]
             for k in ("index", "start", "end", "segment", "paper", "ink", "accent", "lines", "kind")
         }

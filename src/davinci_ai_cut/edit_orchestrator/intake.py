@@ -162,6 +162,8 @@ def options(args):
         model_dir=str(args.model_dir.absolute()) if args.model_dir else None,
         previous=str(args.from_task.absolute()) if args.from_task else None,
         preferences=args.preferences,
+        require_title=getattr(args, "require_title", False),
+        direction_schema="1.1",
         retries=args.retries,
         allow_model=True,
         **library,

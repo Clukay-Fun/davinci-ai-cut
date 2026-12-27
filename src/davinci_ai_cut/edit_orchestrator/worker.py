@@ -305,12 +305,48 @@ def run(root):
     attempt = selection["attempt"]
     require(type(attempt) is int and 0 <= attempt < 3, "导演重试记录无效")
     trace = load(root / f"director-{attempt}.json")
+    metadata = dict(attempt=attempt)
+    art = None
+    if "design_attempt" in selection:
+        from .director import material
+        from .visual import direct_art
+
+        admitted = load(root / "admitted.json")
+        data = material(bundle, tm, config, admitted["hashes"])
+        art, design_attempt = direct_art(
+            root,
+            data,
+            source_sample(root, bundle, tm, data),
+            config.get("require_title", False),
+            tm,
+            config.get("direction_schema", "1.0"),
+        )
+        metadata["design_attempt"] = design_attempt
+        from .director import BRIEF, DIRECT
+        from .model import ask
+
+        expected = data | dict(
+            visual_design=art, validation_error=trace["data"]["validation_error"]
+        )
+        require(
+            trace["data"] == expected and selection["design_attempt"] == design_attempt,
+            "整片设计与逐段决策不符",
+        )
+        ask(
+            root / f"director-{attempt}.json",
+            "ai-director",
+            BRIEF,
+            expected,
+            DIRECT,
+            [source_sample(root, bundle, tm, data)],
+        )
+    else:
+        require("require_title" not in config, "缺少全片设计")
     require(
         trace["role"] == "ai-director"
         and trace["response"]["ticket"] == trace["ticket"]
         and trace["evidence"] == [source_sample(root, bundle, tm, trace["data"]).evidence()]
-        and selection
-        == translate(trace["response"]["result"], bundle, tm, config) | dict(attempt=attempt),
+        and selection == translate(trace["response"]["result"], bundle, tm, config, art) | metadata,
         "导演版本冲突",
     )
     previous = Path(config["previous"]) if config["previous"] else None

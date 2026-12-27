@@ -10,6 +10,18 @@ from .revision import compare, objects, propose
 from .store import current, publish
 
 REVIEW = fields(
+    aesthetics=fields(
+        finish=string(),
+        template=string(),
+        duplication=string(),
+        hierarchy=string(),
+        harmony=string(),
+        consistency=string(),
+        information=string(),
+        rhythm=string(),
+        mobile=string(),
+        judgment=string("retain|improve|reject"),
+    ),
     observation=string(),
     unseen=string(),
     verdict=string("keep|revise|block|revert"),
@@ -31,6 +43,10 @@ BRIEF = """独立检查实际渲染结果。先看当前抽帧，未提供导演
 检查实际信息层次、竖屏可读性、人物与图层位置、动作及剪口。每条意见引用可见帧和该帧的
 对象 id。仅一个具体可操作问题也可提出修订。无实质问题 keep，有局部问题 revise，
 前版更好或修改无改善 revert，确认有核心问题 block。不要为测试而强求修订。
+aesthetics 单独评价成片质感、模板痕迹、内容重复、层级、标题与字幕配合、颜色字体装饰一致、
+图卡理解增量、动态自然度和手机读感，每项给短句与样本依据。
+judgment 只评审美 retain、improve 或 reject。
+主题只是编辑摘要，核对全文与条件，缺少连续证据须说清。标题修改保留人工意见。
 观察与建议每项不超过 150 字。findings 最多三条，id 须原样引用，confidence 在 0 到 1 之间。"""
 
 
@@ -43,7 +59,7 @@ def sample(plan, tm, ranges):
     cuts = {j for _, b, _ in segments(tm)[:-1] for j in (b - 1, b) if 0 <= j < stop}
     fx = {
         f
-        for group in ("motion", "cards", "moves", "portrait")
+        for group in ("motion", "cards", "moves", "portrait", "headlines")
         for o in plan.get(group, [])
         for f in (o["start"], (o["start"] + o["end"]) // 2, o["end"] - 1)
     }
@@ -75,6 +91,8 @@ def inspect(cut, tm, previous=None, ranges=(), *, evidence=None):
         target = {
             k: o[k] for k in ("start", "end", "kind", "ink", "paper", "mix", "params") if k in o
         }
+        if key == "headline":
+            target.update(copy=[line["text"] for line in o["lines"]])
         if key.startswith("cue-"):
             target.update(
                 copy="".join(v["text"] for v in o["layers"]),
@@ -88,6 +106,8 @@ def inspect(cut, tm, previous=None, ranges=(), *, evidence=None):
     data = dict(
         version=state["plan"], frames=frames, objects=targets, range=list(ranges), fps=str(tm.fps)
     )
+    if plan.get("headlines"):
+        data["full_copy"] = ["".join(v["text"] for v in c["layers"]) for c in plan["operations"]]
     samples = [Sample(path, frames, state["artifacts"]["after"])]
     if previous:
         samples.append(

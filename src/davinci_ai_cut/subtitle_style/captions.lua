@@ -1,3 +1,17 @@
+-- An inactive draft clip can acquire an empty Fusion shell during a page switch.
+-- Only inspect it on the already bound Edit timeline. Never export this shell.
+local function passthrough(item)
+    if item:GetFusionCompCount()~=1 then return false end
+    local comp=check(item:GetFusionCompByIndex(1),"inactive_comp")
+    local required={MediaIn1="MediaIn",MediaOut1="MediaOut",Left="AudioDisplay",Right="AudioDisplay"}
+    for _,n in pairs(comp:GetToolList(false)) do
+        if not required[n.Name] or required[n.Name]~=n.ID then return false end
+        required[n.Name]=nil
+    end
+    if next(required) then return false end
+    local port=comp:FindTool("MediaOut1").Input:GetConnectedOutput()
+    return port and port:GetTool().Name=="MediaIn1"
+end
 -- Called only after the full source, timeline and object snapshot has matched.
 local function captions(timeline)
     local style=q.style
@@ -246,6 +260,11 @@ local function captions(timeline)
         end
         local animated=false
         for _,m in ipairs(q.motion or {}) do if m.segment==i-1 then animated=true end end
-        if animated or #rows>0 or #moves>0 or #portraits>0 then segment(i,rows,moves,portraits) else check(clips[i]:GetFusionCompCount()==0,"foreign_layer") end
+        if animated or #rows>0 or #moves>0 or #portraits>0 then
+            segment(i,rows,moves,portraits)
+        elseif clips[i]:GetFusionCompCount()~=0 then
+            check(q.headline and q.step=="materialize" and q.exportDir and not q.importDir and identity(timeline)==q.draft and passthrough(clips[i]),"foreign_layer")
+            out.emptyDraft=(out.emptyDraft or 0)+1
+        end
     end
 end

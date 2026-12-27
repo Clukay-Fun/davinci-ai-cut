@@ -24,6 +24,7 @@ def configure_parser(parser):
     )
     auto.add_argument("--model-dir", type=Path)
     auto.add_argument("--assets", type=Path, help="本机授权素材库 JSON")
+    auto.add_argument("--require-title", action="store_true", help="要求固定主题，无法取证时停止")
     auto.add_argument("--preferences", default="", help="仅填写可交给导演的风格要求")
     auto.add_argument("--from-task", type=Path)
     auto.add_argument("--retries", type=int, default=2)

@@ -54,9 +54,13 @@ local function cardLayer(row,node,comp,chain,offset,spline)
         end
         chain=m.Name
     end
-    layer("Paper",true,row.paper,{0.5,0.854,0.84,0.146})
-    layer("Rule",true,row.accent,{0.105,0.854,0.009,0.085})
-    if row.kind=="compare" then layer("Divider",true,row.accent,{0.51,0.854,0.61,0.0015}) end
+    if row.finish~="type" then
+        layer("Paper",true,row.paper,{0.5,0.854,0.84,0.146})
+    end
+    if not row.finish then
+        layer("Rule",true,row.accent,{0.105,0.854,0.009,0.085})
+        if row.kind=="compare" then layer("Divider",true,row.accent,{0.51,0.854,0.61,0.0015}) end
+    end
     for j,v in ipairs(row.lines) do layer("Line"..j,false,row.ink,v) end
     if not node then out.cards=out.cards+1 end
     return chain

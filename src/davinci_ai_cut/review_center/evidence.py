@@ -85,7 +85,7 @@ def record_list(plan):
             items = (items or {}).get("layers", [])
         for item in items:
             lines = item.get("layers", item.get("lines", []))
-            text = " ".join(dict.fromkeys(v["text"] for v in lines))
+            text = ("" if key == "operations" else " / ").join(v["text"] for v in lines)
             title = text or item.get("text") or item.get("kind") or item.get("id", label)
             detail = {
                 k: item[k]
@@ -240,6 +240,14 @@ def collect(root, result, comparison=None):
     attempt = read(root / "selection.json")["attempt"]
     require(type(attempt) is int and 0 <= attempt < 3, "导演记录无效")
     director = trace(root, index, f"director-{attempt}.json")
+    art = plan.get("intent", {}).get("art")
+    if art:
+        choice = read(root / "selection.json")["design_attempt"]
+        require(type(choice) is int and 0 <= choice < 3, "全片设计记录无效")
+        require(trace(root, index, f"director-design-{choice}.json") == art, "全片设计不符")
+    if plan.get("headlines"):
+        path = cut / "theme-alpha.mov"
+        require(dict(relative=path.name, **fingerprint(path)) in index["media"], "透明载体缺失")
     links = {
         "原生工程 · DRP": checked(cut / "backup.drp", assets["backup"]).as_uri(),
         "素材目录": media.parent.as_uri() + "/",
@@ -249,6 +257,8 @@ def collect(root, result, comparison=None):
         "独立审片": (cut / "review.json").as_uri(),
         "自动检查": (cut / "video-review.json").as_uri(),
     }
+    if plan.get("headlines"):
+        links["标题透明载体"] = (cut / "theme-alpha.mov").as_uri()
     issues = [
         dict(start=float(Fraction(i["start"])), title=i["kind"], reason=i.get("limitation", ""))
         for i in index["issues"]
@@ -274,6 +284,8 @@ def collect(root, result, comparison=None):
             for k in ("observation", "unseen", "findings", "coverage", "verdict", "frames")
         },
         director={k: director[k] for k in ("purpose", "omissions")},
+        design=art,
+        aesthetics=review.get("aesthetics"),
         issues=issues,
         pending=result["pending"],
         script=result["script_origin"],
@@ -297,6 +309,8 @@ def candidate(other, data):
         proof=candidate["links"]["交付清单"],
         review=candidate["review"]["observation"],
         director=candidate["director"],
+        design=candidate["design"],
+        aesthetics=candidate["aesthetics"],
         links=candidate["links"],
         job=candidate["job"],
     )

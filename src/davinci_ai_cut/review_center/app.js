@@ -152,6 +152,20 @@ function show(n) {
     if(!entries.length) block('未执行或未记录','当前版本没有此类可核实的操作。');
     update();
   } else if(n===1) {
+    const art=v.design||(!v.events && D.design);
+    const critique=v.aesthetics||(!v.events && D.aesthetics);
+    if(art) {
+      block('全片主题',art.theme);
+      block('观众与方向',art.audience+' · '+art.direction);
+      block('标题',art.title_strategy);
+      block('层级与留白',art.hierarchy+' '+art.composition);
+      block('信息与动效',art.card_strategy+' '+art.motion);
+      block('取舍与手机读感',art.exclusions+' '+art.phone);
+    }
+    if(critique) {
+      node(panel,'h2','独立审美 · '+critique.judgment);
+      for(const [id,title] of Object.entries({finish:'质感',template:'模板感',duplication:'信息重复',hierarchy:'层级',harmony:'标题与字幕',consistency:'风格一致性',information:'信息增量',rhythm:'动态节奏',mobile:'手机读感'})) block(title,critique[id]);
+    }
     if(v.review) block(v.label+' · 独立意见',v.review);
     if(v.director) block('候选导演',v.director.purpose);
     if(v.events) node(panel,'h2','以下为原交付 · '+D.cut);
@@ -188,7 +202,8 @@ for(const el of [audio,main]) {
   el.onseeked=()=>{
     sync(true);
     if(tab!==0 || player()!==el || !el.paused || source()) return;
-    const match=entries.find(([_,start,end])=>start<=el.currentTime && el.currentTime<end);
+    const match=entries.filter(([_,start,end])=>start<=el.currentTime && el.currentTime<end)
+      .sort((a,b)=>(a[2]-a[1])-(b[2]-b[1]))[0];
     if(match && match[0].offsetTop>panel.parentElement.clientHeight*.62)
       panel.parentElement.scrollTop=match[0].offsetTop-panel.parentElement.clientHeight*.4;
   };

@@ -23,6 +23,7 @@ def compose(bundle, tm, run, baseline, intent, track=None):
             "replace_image",
             "motion",
             "sound",
+            "art",
             "accents",
             "sizes",
         }
@@ -105,6 +106,10 @@ def compose(bundle, tm, run, baseline, intent, track=None):
 
         require(not {"replace_image", "test_portrait"} & set(intent), "声音与单项复验冲突")
         plan.update(schema_version="2.7", sound=spec(intent["sound"], plan["operations"], tm))
+    if "art" in intent:
+        from .visual import apply
+
+        apply(plan, tm, intent["art"])
     return plan
 
 
@@ -135,6 +140,10 @@ def enrich(q, plan):
 
 
 def readback(q, r):
+    if "headline" in q:
+        from .headline import verify_identity
+
+        verify_identity(q, r)
     if "sound" in q:
         identities = r["audio"].split(",")
         require(
@@ -184,7 +193,7 @@ def preview(folder, tm, plan):
             folder / "after.mp4",
             proof["frames"],
             plan["moves"],
-            plan.get("cards", ()),
+            [*plan.get("cards", ()), *plan.get("headlines", ())],
         ),
         framing=inspect(folder / "after.mp4", tm, plan),
     )

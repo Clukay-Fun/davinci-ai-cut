@@ -26,7 +26,7 @@ local function snapshot(t)
     local objects = {}
     local target
     for _, kind in ipairs({"video","audio"}) do
-        local extra=kind=="video" and q.images and t:GetName()=="Preview"
+        local extra=kind=="video" and ((q.images and t:GetName()=="Preview") or (q.headline and t:GetName()~=q.base))
         local count=t:GetTrackCount(kind)
         check((count==1 or (extra and count==2) or (kind=="audio" and q.sound and count>=2 and count<=q.sound[#q.sound].track)) and t:GetIsTrackEnabled(kind,1), "tracks")
         local items = t:GetItemListInTrack(kind,1)
@@ -157,6 +157,7 @@ end
 --@motion
 --@cards
 --@sound
+--@headline
 --@captions
 --@colors
 --@layoutTrial
@@ -218,6 +219,7 @@ local function run()
         snapshot(draft)
         check(out.objects==q.draftObjects and out.origin==q.parentOrigin,"draft_changed")
         captions(draft)
+        if q.headline then headline(p,draft,true) end
         q.importDir=q.exportDir
         q.exportDir=nil
         if p:GetTimelineCount()==2 then
@@ -237,6 +239,7 @@ local function run()
     if not q.colors then grade(item) end
     if q.captions then captions(t) end
     if q.colors then colors(t) end
+    if q.headline then headline(p,t,false) end
     if q.images then images(p,t) end
     if q.sound then sound(p,t) end
     if q.step=="layoutTrial" then

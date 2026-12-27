@@ -47,7 +47,7 @@ def context(folder, state):
     plan = load(folder / "edit-plan.json")
     require(digest(plan) == state["plan"], "计划被更改")
     tm = TimelineMap.from_dict(load(Path(bundle["timeline"])))
-    if plan.get("schema_version") in ("2.3", "2.4", "2.5", "2.6", "2.7"):
+    if plan.get("schema_version") in ("2.3", "2.4", "2.5", "2.6", "2.7", "2.8"):
         from .sequence import validate_sequence
 
         action = validate_sequence(plan, bundle, tm, state["run"], state["baseline"])
@@ -61,6 +61,10 @@ def context(folder, state):
         action = validate_captions(plan, bundle, tm, state["run"], state["baseline"])
     else:
         action = validate(plan, state["run"], state["baseline"], tm)
+    if action.get("headlines") and "materialize" in state["receipts"]:
+        from .headline import verify_carrier
+
+        verify_carrier(folder, action)
     if "sound_plan" in state:
         from davinci_ai_cut.audio_mix.stage import verify_assets
 
@@ -112,7 +116,7 @@ def request_for(folder, state, bundle, tm, op):
     base = step in ("prepare", "before", "checkpoint")
     assigned = "rebind" if restored else "bind"
     project = restore if restored else state["project"]
-    composite = op.get("schema_version") in ("2.3", "2.4", "2.5", "2.6", "2.7")
+    composite = op.get("schema_version") in ("2.3", "2.4", "2.5", "2.6", "2.7", "2.8")
     captions = op.get("schema_version") == "2.1" or composite
     color = op.get("schema_version") == "2.2"
     control = op["operations"][0] if captions or color else op
@@ -181,6 +185,16 @@ def request_for(folder, state, bundle, tm, op):
                 from .sequence import enrich
 
                 enrich(q, op)
+                if op.get("headlines") and step != "apply":
+                    from .headline import carrier
+
+                    q["headline"] = dict(
+                        lines=op["headlines"][0]["lines"], path=carrier(folder, op, tm)
+                    )
+                    if step not in ("materialize", "rebind"):
+                        q["themeIdentity"] = receipts["rebind" if restored else "materialize"][
+                            "theme"
+                        ]
                 if op.get("sound") and step in ("mix", "mixed", "backup"):
                     from davinci_ai_cut.audio_mix.stage import attach
 
@@ -392,10 +406,11 @@ def advance(folder, send=bridge.call):
                 return state
             if (
                 step == "backup"
-                and ctx[-1].get("schema_version") in ("2.1", "2.3", "2.4", "2.5", "2.6", "2.7")
+                and ctx[-1].get("schema_version")
+                in ("2.1", "2.3", "2.4", "2.5", "2.6", "2.7", "2.8")
                 and "source_picture" not in state.get("preview", {})
             ):
-                if ctx[-1]["schema_version"] in ("2.3", "2.4", "2.5", "2.6", "2.7"):
+                if ctx[-1]["schema_version"] in ("2.3", "2.4", "2.5", "2.6", "2.7", "2.8"):
                     from .sequence import preview
                 else:
                     from davinci_ai_cut.subtitle_style.evidence import preview

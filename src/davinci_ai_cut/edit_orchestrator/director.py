@@ -70,6 +70,8 @@ cards 可选 title、note、compare（两行）、image（至少 5 秒）。每�
 的文案原词，写来源句号。仅 image 可有 asset，其余用空字符串。避免简单重复整条字幕。
 motion 中 underline 目标为图卡列表下标，dip 目标为左段号且 strength 不超过 0.42，
 outro 目标为最后一句编号且不超过 0.55。音乐、音效只选下发的可用 ID，无音乐则两项均为空。
+按 visual_design 执行，字幕 font、face、fill 以及 palette.accent 原样采用。固定主题由独立轨执行，\
+有主题或 card_finish=none 时 cards 必须为空。局部文字只在跨句对照等确有信息增量时使用。\
 不要引用不存在的段号或编号。每条理由须简短单行。"""
 
 
@@ -147,9 +149,11 @@ def material(bundle, tm, config, hashes):
     )
 
 
-def translate(answer, bundle, tm, config):
+def translate(answer, bundle, tm, config, art=None):
     _check(answer, DIRECT)
     intent = {k: answer[k] for k in ("style", "moves", "cards", "portrait", "motion")}
+    if art is not None:
+        intent["art"] = art
     intent["images"] = config["images"]
     grades = [g for g in answer["grades"] if any(g[k] != v for k, v in NEUTRAL.items())]
     intent["grades"] = grades
@@ -203,6 +207,17 @@ def direct(folder, bundle, tm, config):
     require(admitted["bundle"] == bundle, "导演输入与准入不符")
     data = material(bundle, tm, config, admitted["hashes"])
     sample = source_sample(folder, bundle, tm, data)
+    from .visual import direct_art
+
+    art, design_attempt = direct_art(
+        folder,
+        data,
+        sample,
+        config.get("require_title", False),
+        tm,
+        config.get("direction_schema", "1.0"),
+    )
+    data = dict(data, visual_design=art)
     error = ""
     for attempt in range(3):
         try:
@@ -214,11 +229,11 @@ def direct(folder, bundle, tm, config):
                 DIRECT,
                 [sample],
             )
-            result = translate(answer, bundle, tm, config)
+            result = translate(answer, bundle, tm, config, art)
             from .sequence import compose
 
             compose(bundle, tm, "validation", "validation", result["intent"])
-            return result | dict(attempt=attempt)
+            return result | dict(attempt=attempt, design_attempt=design_attempt)
         except (ValueError, KeyError, TypeError) as e:
             if attempt == 2:
                 raise

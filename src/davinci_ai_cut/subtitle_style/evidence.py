@@ -97,11 +97,24 @@ def compare(a, b, plan, frames, *, revision=False):
             for f in range(first, last):
                 active.setdefault(f, []).append((key, _bounds(layer), stable))
     require(proof, "无可验证的字幕目标")
+    titles = (
+        []
+        if revision
+        else [
+            _bounds(line | dict(zoom=1))
+            for head in plan.get("headlines", [])
+            for line in head["lines"]
+        ]
+    )
+    title_hits = [0] * len(titles)
     control = 0
     maximum = 0
     with _diff(a, b) as pipe:
         for f in range(frames):
             frame = _read(pipe)
+            for n, box in enumerate(titles):
+                if _count(frame, box) >= 10:
+                    title_hits[n] += 1
             if f in active:
                 for key, box, stable in active[f]:
                     changed = _count(frame, box)
@@ -123,13 +136,21 @@ def compare(a, b, plan, frames, *, revision=False):
                 changed = sum(frame.translate(ABOVE))
                 if not revision and any(c["start"] <= f < c["end"] for c in plan.get("cards", ())):
                     changed -= _count(frame, (0, 0, W, H // 4))
+                elif titles:
+                    # Remove only measured glyph rectangles, never the full top band.
+                    for box in titles:
+                        changed -= _count(frame, box)
                 maximum = max(maximum, changed)
                 control += 1
         require(not pipe.read(1), "额外渲染帧")
     absent = [k for k, d in proof.items() if not d["stable"]]
     require(not absent, f"稳定帧缺少字幕区域差异 {absent}")
     require(maximum < 120, f"字幕或修订区间外变化过大 {maximum}")
-    return dict(layers=proof, control_frames=control, control_max=maximum)
+    evidence = dict(layers=proof, control_frames=control, control_max=maximum)
+    if titles:
+        require(all(n == frames for n in title_hits), f"全局标题区域差异缺帧 {title_hits}/{frames}")
+        evidence["title_region_frames"] = title_hits
+    return evidence
 
 
 def preview(folder, tm, plan):

@@ -47,3 +47,5 @@ Astra 在独立分支连续交付。先提交规则与计划，随后在其上�
 | [工具](../../../skills/davinci-tool-control/SKILL.md) | Alex edit-davinci-video、render-davinci-video。把分轨、边界和出片检查绑定实际回读 |
 | [安全](../../../skills/davinci-project-safety/SKILL.md) | Alex smooth-davinci-audio-cuts、clean-davinci-dialogue。保护剪口与原始对白，禁自动修剪 |
 | [审片](../../../skills/davinci-review/SKILL.md) | Qiyas autonomous-director、rule-of-six-judge、grade-critic 与 editing-videos 的 review-checklist。区分事实和主观感受，缺证保留未验 |
+
+新增[全片视觉指导与审美专项复验](visual-direction.md)。
