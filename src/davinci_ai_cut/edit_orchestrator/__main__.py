@@ -42,6 +42,16 @@ def configure_parser(parser):
     start.add_argument("--retries", type=int, default=2)
     analyze = commands.add_parser("analyze-color", help="逐段测量亮度与通道，输出本机 JSON")
     analyze.add_argument("--inputs", type=Path, required=True)
+    review = commands.add_parser("review", help="只读历史交付，生成独立审阅页")
+    review.add_argument("--output", type=Path, required=True)
+    review.add_argument("--comparison", type=Path, help="已验证的另名工程修改副本目录")
+    review.add_argument(
+        "--candidate",
+        type=Path,
+        action="append",
+        default=[],
+        help="同原片同剪口的独立交付目录，可重复",
+    )
     commands.add_parser("status", help="查看本机进度")
     new = commands.add_parser("create", help="从本地管理器或已验证的前一任务创建独立工程")
     new.add_argument("--from-task", type=Path, help="已交付且仍在前台的任务目录")
@@ -109,6 +119,18 @@ def run_command(args: argparse.Namespace):
             print(json.dumps(analyze(bundle, tm)))
             return 0
         folder = args.directory.absolute()
+        if args.operation == "review":
+            from davinci_ai_cut.review_center import generate
+
+            print(
+                json.dumps(
+                    generate(
+                        folder, args.output, comparison=args.comparison, candidates=args.candidate
+                    ),
+                    ensure_ascii=False,
+                )
+            )
+            return 0
         if args.operation == "start" or (
             args.operation in ("status", "resume") and (folder / "job.json").is_file()
         ):

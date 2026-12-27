@@ -348,11 +348,27 @@ def run(root):
     from .handoff import audit
 
     audit(root, result, tm)
+    finalize(root, result)
+
+
+def finalize(root, result):
+    from davinci_ai_cut.review_center import receipt
+
     report = root / "delivery.json"
     if not report.exists():
-        publish(report, result)
-    require(load(report) == result, "交付记录与当前产物冲突")
-    record(root, "delivered", cut=result["cut"], project=result["project"], report=str(report))
+        publish(report, result | {"review_center": receipt(root, result)})
+    require(not report.is_symlink(), "交付记录不可为链接")
+    saved = load(report)
+    page = saved.pop("review_center", None)
+    require(saved == result, "交付记录与当前产物冲突")
+    record(
+        root,
+        "delivered",
+        cut=result["cut"],
+        project=result["project"],
+        report=str(report),
+        review_center=page,
+    )
 
 
 if __name__ == "__main__":
