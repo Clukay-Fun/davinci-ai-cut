@@ -79,7 +79,13 @@ local function portraitLayer(op,node,comp,chain,offset,spline)
     end
     local parameter=op.kind=="light" and "Gain" or "XBlurSize"
     local value=op.kind=="light" and 1.09 or (op.kind=="tone" and 6.5 or 1.9)
-    local lift=q.crop and op.kind=="light"
+    if q.currentFit then
+        check((op.kind=="light" and op.value>1 and op.value<=1.28 and op.mix<=0.55) or
+            (op.kind=="tone" and op.value>=5 and op.value<=10 and op.mix<=0.55) or
+            (op.kind=="soften" and op.value>=1.4 and op.value<=3.4 and op.mix<=0.28),"fit_range")
+        parameter,value=op.kind=="light" and "Gamma" or "XBlurSize",op.value
+    end
+    local lift=not q.currentFit and q.crop and op.kind=="light"
     if lift then parameter,value="Gamma",1.32 end
     local mode=op.kind=="tone" and "Color" or "Normal"
     if node then
@@ -127,7 +133,18 @@ local function portraitLayer(op,node,comp,chain,offset,spline)
     if q.testPortrait and q.step=="bypass" and same(mix:GetInput("Blend"),op.mix) then
         mix.Blend=0
     end
-    check(same(mix:GetInput("Blend"),q.testPortrait and q.revised and 0 or op.mix),"skin_strength")
+    local expected=(q.testPortrait and q.revised or q.visualOff==op.kind) and 0 or op.mix
+    if q.visualOff then
+        local previous=q.visualFrom==op.kind and 0 or op.mix
+        local actual=mix:GetInput("Blend")
+        check(same(actual,previous) or ((q.job or q.reconcile) and same(actual,expected)),"unexpected_skin_state")
+        if not q.preflight and not same(actual,expected) then
+            check(not q.job,"changed_during_render")
+            mix.Blend=expected
+            out.partial="skin_toggle"
+        end
+    end
+    if not q.preflight then check(same(mix:GetInput("Blend"),expected),"skin_strength") end
     out.portraits=out.portraits+1
     return gate.Name
 end

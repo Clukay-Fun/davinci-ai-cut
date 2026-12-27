@@ -17,6 +17,7 @@ def compose(bundle, tm, run, baseline, intent, track=None):
             "moves",
             "crop",
             "skin_fit",
+            "transfer",
             "portrait",
             "test_portrait",
             "grades",
@@ -85,6 +86,17 @@ def compose(bundle, tm, run, baseline, intent, track=None):
             )
             layers[0]["fill"] = color
     sample = frames(tm)
+    transfer = intent.get("transfer")
+    if transfer is not None:
+        require(
+            local
+            and "adaptation" in intent["protocol"]
+            and not {"crop", "skin_fit", "test_portrait"} & intent.keys()
+            and not any(intent[k] for k in ("moves", "portrait", "grades")),
+            "视觉适配不允许叠加或降级替换",
+        )
+        require(track is None or track == transfer["track"], "人像轨迹与当期测量不符")
+        track = transfer["track"]
     if track is None:
         track = locate(bundle["video"], sample, tm.source["video_stream_index"])
     require(set(track) == set(map(str, sample)), "人脸采样覆盖不一致")
@@ -97,13 +109,17 @@ def compose(bundle, tm, run, baseline, intent, track=None):
         screen=screen(track, moves),
         skipped=skipped,
     )
+    if transfer is not None:
+        from .adaptation import apply
+
+        apply(plan, transfer, tm)
     if "skin_fit" in intent:
         require(intent["skin_fit"] == "zones.1" and "crop" in intent, "人像配准模式无效")
     if "crop" in intent:
         from davinci_ai_cut.reference_style.calibration import project_screen
 
         project_screen(plan, intent["crop"])
-    if "portrait" in intent or "grades" in intent:
+    if transfer is None and ("portrait" in intent or "grades" in intent):
         from davinci_ai_cut.color_grade.grade import operations
         from davinci_ai_cut.portrait_enhance.plan import build
 
@@ -174,6 +190,10 @@ def enrich(q, plan):
             {k: o[k] for k in ("start", "end", "segment", "kind", "width", "height", "mix", "keys")}
             for o in plan["portrait"]
         ]
+        if "transfer" in plan["intent"]:
+            q["currentFit"] = True
+            for op, layer in zip(plan["portrait"], q["portraits"], strict=True):
+                layer["value"] = op["value"]
         q["testPortrait"] = plan["intent"].get("test_portrait", False)
     if plan.get("colors") and q["step"] != "apply":
         q["colors"] = [
@@ -223,6 +243,10 @@ def preview(folder, tm, plan):
     from davinci_ai_cut.subtitle_style.evidence import preview as caption_preview
 
     proof = caption_preview(folder, tm, plan)
+    if "transfer" in plan.get("intent", {}):
+        from davinci_ai_cut.portrait_enhance.comparison import compare
+
+        proof.update(compare(folder, tm, plan, proof))
     if plan.get("sound"):
         from davinci_ai_cut.audio_mix.check import compare
 
@@ -237,14 +261,24 @@ def preview(folder, tm, plan):
         proof["cards"] = visible(
             folder / "before.mp4", folder / "after.mp4", proof["frames"], plan["cards"]
         )
+    # A graded endpoint is not a geometric reset control. Check the same
+    # endpoint with the CDL disabled, then check the final export for dark edges.
+    moves = plan["moves"]
+    overlays = [*plan.get("cards", ()), *plan.get("headlines", ())]
+    if moves and "noGrade" in proof.get("visual_passes", []):
+        reset = edges_and_returns(
+            folder / "before.mp4", folder / "noGrade.mp4", proof["frames"], moves, overlays
+        )
+        borders = edges_and_returns(
+            folder / "before.mp4", folder / "after.mp4", proof["frames"], []
+        )
+        borders.update(reset_errors=reset["reset_errors"], reset_control="noGrade")
+    else:
+        borders = edges_and_returns(
+            folder / "before.mp4", folder / "after.mp4", proof["frames"], moves, overlays
+        )
     return dict(
         **proof,
-        **edges_and_returns(
-            folder / "before.mp4",
-            folder / "after.mp4",
-            proof["frames"],
-            plan["moves"],
-            [*plan.get("cards", ()), *plan.get("headlines", ())],
-        ),
+        **borders,
         framing=inspect(folder / "after.mp4", tm, plan),
     )

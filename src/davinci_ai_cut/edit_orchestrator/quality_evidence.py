@@ -109,21 +109,33 @@ def _portrait(req, plan, state, issue):
     widths = [b[2] - b[0] for b in plan["screen"].values() if b]
     requested = any(v != "unknown" for v in req["portrait"].values())
     measured = state["proof"].get("portrait", {})
+    current = False
+    if "visual" in req:
+        from .adaptation import check_passes
+
+        current = check_passes(req, plan, state, issue)
     results = {}
     for kind in ("light", "tone", "soften"):
         selected = [o for o in ops if o["kind"] == kind]
         proven = [
             o["id"]
             for o in selected
-            if state["proof"].get("reopen") == "strength_zero_readback_and_render"
-            and "restored" in state["artifacts"]
+            if (
+                current
+                or (
+                    state["proof"].get("reopen") == "strength_zero_readback_and_render"
+                    and "restored" in state["artifacts"]
+                )
+            )
             and measured.get(o["id"], {}).get("signal") == "measured"
             and measured[o["id"]].get("samples", 0) > 0
         ]
+        if current and not selected:
+            issue("U", "FIT_LAYER_MISSING", f"{kind} 没有可核验的当期窗口")
         results[kind] = dict(planned=len(selected), measured=proven)
         if len(proven) < len(selected):
             issue("U", "PORTRAIT_UNVERIFIED", f"{kind} 缺少独立开关成像证据")
-    if requested and not req["registered"]:
+    if requested and not req["registered"] and not current:
         # A face box or an empty list of effects does not constitute a new-source fit.
         issue("U", "PORTRAIT_FIT_MISSING", "异源人像缺少当期适配测量与处置证据")
     if requested and not ops:

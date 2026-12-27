@@ -13,6 +13,8 @@ def binding(req):
     p = dict(schema="reference.2", requirements=digest(req), title_input=req["title"]["source"])
     if "speech" in req["content"]:
         p["caption_source"] = req["content"]["speech"]["schema"]
+    if "visual" in req:
+        p["adaptation"] = req["visual"]["evidence"]
     return p
 
 
@@ -20,13 +22,19 @@ def validate_intent(intent):
     art = intent.get("art", {})
     if "protocol" not in intent:
         require("locked_title" not in art, "旧计划不接受锁定标题")
+        require("transfer" not in intent, "旧计划不接受当期适配参数")
         return False
     from re import fullmatch
 
     p = intent["protocol"]
     require(
-        set(p) - {"caption_source"} == {"schema", "requirements", "title_input"}
+        set(p) - {"caption_source", "adaptation"} == {"schema", "requirements", "title_input"}
         and ("caption_source" not in p or p["caption_source"] == SOURCE)
+        and ("adaptation" in p) == ("transfer" in intent)
+        and (
+            "adaptation" not in p
+            or ("caption_source" in p and fullmatch("[a-f0-9]{64}", p["adaptation"]))
+        )
         and p["schema"] == "reference.2"
         and fullmatch("[a-f0-9]{64}", p["requirements"])
         and "profile_sha256" in art,
@@ -56,6 +64,7 @@ def matches(req, plan):
     expected = req["title"]["expected"]
     return (
         intent.get("protocol") == binding(req)
+        and intent.get("transfer") == req.get("visual", {}).get("controls")
         and art["profile_sha256"] == req["profile"]["sha256"]
         and art.get("locked_title", {}).get("text") == expected
         and art.get("locked_title", {}).get("sha256")
@@ -80,7 +89,11 @@ def verify_job(root, bundle, hashes, tm, plan):
         and all(config["snapshot"][k] == hashes[k] for k in ("video", "script")),
         "任务输入与原始准入不符",
     )
-    req = build_requirements(status(root)["job"], config, bundle, hashes, tm, reference(config))
+    from .adaptation import prepare
+
+    profile = reference(config)
+    req = build_requirements(status(root)["job"], config, bundle, hashes, tm, profile)
+    req = prepare(root, req, config, bundle, tm, profile)
     require(
         req == load(root / "requirements.json") and matches(req, plan),
         "任务、标题或应有清单与计划不符",

@@ -105,7 +105,9 @@ def launch(root):
 
 def handle(args, root):
     if args.operation == "start":
-        initialize(root, options(args))
+        from davinci_ai_cut.portrait_enhance.transfer import VERSION
+
+        initialize(root, options(args) | dict(visual_transfer=VERSION))
     result = status(root) if args.operation == "status" else launch(root)
     print(canonical(result), flush=True)
     return int(result["state"] == "stopped") * 2
@@ -318,12 +320,14 @@ def _direct(root, bundle, tm, config, hashes):
     attempt = selection["attempt"]
     require(type(attempt) is int and 0 <= attempt < 3, "导演重试记录无效")
     trace = load(root / f"director-{attempt}.json")
-    from .director import BRIEF, REFERENCE_DIRECT, material
+    from .director import REFERENCE_DIRECT, brief_for, material
     from .model import ask
     from .visual import direct_art
 
     require("design_attempt" in selection, "无样片适配记录，不能复用旧导演结果")
-    data = material(bundle, tm, config, hashes)
+    from .adaptation import briefing
+
+    data = briefing(root, material(bundle, tm, config, hashes))
     sample = source_sample(root, bundle, tm, data)
     art, design_attempt = direct_art(
         root, data, sample, config["require_title"], tm, config["direction_schema"]
@@ -337,7 +341,7 @@ def _direct(root, bundle, tm, config, hashes):
     ask(
         root / f"director-{attempt}.json",
         "ai-director",
-        BRIEF,
+        brief_for(data),
         expected,
         REFERENCE_DIRECT,
         [sample],
@@ -364,8 +368,13 @@ def _run(root):
     requirements = quality.build_requirements(
         status(root)["job"], config, bundle, admitted["hashes"], tm, profile
     )
+    from .adaptation import prepare as adapt
+
+    if requirements["title"].get("conflicts"):
+        quality.checkpoint(root / "requirements.json", requirements)
+        quality.ensure_title(root, requirements)
+    requirements = adapt(root, requirements, config, bundle, tm, profile, create=True)
     quality.checkpoint(root / "requirements.json", requirements)
-    quality.ensure_title(root, requirements)
     record(root, "direct", requirements=digest(requirements))
     selection, selected_profile = _direct(root, bundle, tm, config, admitted["hashes"])
     previous = Path(config["previous"]) if config["previous"] else None

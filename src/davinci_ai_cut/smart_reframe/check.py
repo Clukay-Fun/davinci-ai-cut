@@ -127,4 +127,39 @@ def inspect(path, tm, plan):
             continue
         active = [c for c in plan["operations"] if c["start"] <= int(f) < c["end"]]
         require(not active or box[1] > caption_top(active, aspect), "人脸与字幕保护区重叠")
-    return dict(samples=len(observed), unlocated=uncovered, moves=moves)
+    proof = dict(samples=len(observed), unlocated=uncovered, moves=moves)
+    if "transfer" in plan.get("intent", {}):
+        proof["current"] = current_framing(plan, observed, aspect)
+    return proof
+
+
+def current_framing(plan, observed, aspect):
+    """Compare actual post-render boxes to the projection, not to source coordinates."""
+    rows = []
+    missing = []
+    for f, expected in plan["screen"].items():
+        if not expected:
+            continue
+        actual = subject(observed.get(f, []))
+        if not actual:
+            missing.append(int(f))
+            continue
+        active = [c for c in plan["operations"] if c["start"] <= int(f) < c["end"]]
+        margin = actual[1] - caption_top(active, aspect)
+        rows.append(
+            dict(
+                frame=int(f),
+                width=actual[2] - actual[0],
+                center=(actual[2] + actual[0]) / 2,
+                face_top=1 - actual[3],
+                safe=safe(actual, 0) and margin > 0,
+                caption_gap=margin if active else None,
+                error=max(abs(a - b) for a, b in zip(actual, expected, strict=True)),
+            )
+        )
+    return dict(
+        samples=rows,
+        missing=missing,
+        face_width=median(r["width"] for r in rows) if rows else None,
+        max_error=max((r["error"] for r in rows), default=None),
+    )

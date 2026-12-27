@@ -24,9 +24,14 @@ local function colors(t)
             check(enabled and ((label=="" and neutral) or (label==decision.label and (neutral or equal(actual,cdl(decision))))),"occupied_color")
         else
             check(label==decision.label and equal(actual,cdl(decision)),"color_modified")
-            check(q.step=="bypass" or enabled==q.enabled,"color_status")
+            if q.visualOff then
+                check(enabled==(q.visualFrom~="grade") or ((q.job or q.reconcile) and enabled==q.enabled),"unexpected_color_state")
+            else
+                check(q.step=="bypass" or enabled==q.enabled,"color_status")
+            end
         end
     end
+    if q.preflight then return end
     local result={}
     for _,decision in ipairs(q.colors) do
         local item=clips[decision.index]
@@ -41,6 +46,9 @@ local function colors(t)
                 check(item:SetCDL(goal),"write_grade")
                 out.partial="cdl"
             end
+        elseif q.visualOff and enabled~=q.enabled then
+            check(not q.job and g:SetNodeEnabled(1,q.enabled),"toggle_current_grade")
+            out.partial="grade_toggle"
         elseif q.step=="bypass" and not q.enabled and enabled then
             check(g:SetNodeEnabled(1,false),"disable_grade")
         end
